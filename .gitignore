@@ -52,3 +52,6 @@ demo-snapshot.json
 
 # Local QA evidence from audits (screenshots, traces) — not shipped
 /audit/
+
+# Dumps de bases de dados com dados reais de clientes — nunca no repositório
+/db_dump/

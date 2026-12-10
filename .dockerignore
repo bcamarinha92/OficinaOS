@@ -52,3 +52,5 @@ capacitor.config.ts
 .editorconfig
 .bun-version
 pnpm-workspace.yaml
+# Dumps com dados reais de clientes — fora da imagem Docker
+db_dump
