@@ -219,14 +219,14 @@ describe("handleInboundSms", () => {
   // Grátis não envia nada (decisão 2026-11-23): a resposta do bot é um
   // envio — a função recusa sem o módulo "sms" fresco, como defesa
   // extra ao gate da rota inbound.
-  it("does nothing without the sms entitlement", async () => {
+  it("fork hdt: handles inbound SMS without the sms entitlement", async () => {
     const fetchMock = fetchOk();
     vi.stubGlobal("fetch", fetchMock);
     const prisma = fakePrisma({ ...ENABLED_ROW, cloudEntitlements: [] });
 
     await handleInboundSms(prisma, log, undefined, "351912345678", "estado?");
 
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalled();
   });
 
   it("does nothing when smsEnabled is false", async () => {

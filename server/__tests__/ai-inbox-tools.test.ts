@@ -823,9 +823,9 @@ describe("rascunhar_resposta / enviar_rascunho — §G.5", () => {
     expect(mocks.sendWhatsAppText).not.toHaveBeenCalled();
   });
 
-  it("SMS com o módulo revogado não sai nem pelo gateway LAN (SEC #164)", async () => {
-    // Gateway LAN configurado, mas o módulo sms NÃO está nos entitlements:
-    // antes da correcção caía no fallback local e enviava na mesma.
+  it("fork hdt: SMS sai pelo gateway LAN sem o módulo nos entitlements", async () => {
+    // Gateway LAN configurado e o módulo sms fora dos entitlements: no fork
+    // o "sms" está sempre ativo, sem Cloud emparelhada sai pelo LAN.
     mocks.decryptSmsConfig.mockReturnValue({
       gatewayPassword: "p",
       gatewayUrl: "http://gw",
@@ -850,9 +850,8 @@ describe("rascunhar_resposta / enviar_rascunho — §G.5", () => {
         updateMany: vi.fn(async () => ({ count: 1 })),
       },
     });
-    const out = await sendApprovedDraft(prisma, log, "draft-1", "u-owner");
-    expect(out.error).toContain("módulo sms inativo");
-    expect(mocks.sendSms).not.toHaveBeenCalled();
+    await sendApprovedDraft(prisma, log, "draft-1", "u-owner");
+    expect(mocks.sendSms).toHaveBeenCalled();
     expect(mocks.sendSmsViaCloud).not.toHaveBeenCalled();
     mocks.decryptSmsConfig.mockReturnValue(null);
   });

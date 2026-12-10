@@ -200,7 +200,7 @@ describe("notify: WHATSAPP enqueue consent gate", () => {
     expect(mocks.queueNotification).not.toHaveBeenCalled();
   });
 
-  it("does not enqueue SMS without the sms module (fallback included)", async () => {
+  it("fork hdt: enqueues SMS through the LAN gateway without the sms module", async () => {
     mocks.findManyNotificationTemplatesByName.mockResolvedValue([
       { body: "hi {{customerName}}", channel: "WHATSAPP" },
     ]);
@@ -222,11 +222,35 @@ describe("notify: WHATSAPP enqueue consent gate", () => {
       recipients: {},
     });
 
-    // WHATSAPP enfileira (módulo ativo) — SMS e o fallback não.
+    // O "sms" está sempre ativo e o gateway LAN está ligado.
     const channels = mocks.queueNotification.mock.calls.map(
       (c) => c[1].channel
     );
-    expect(channels).toEqual(["WHATSAPP"]);
+    expect(channels).toContain("WHATSAPP");
+    expect(channels).toContain("SMS");
+  });
+
+  it("fork hdt: no SMS without a transport (LAN gateway off, Cloud unpaired)", async () => {
+    mocks.findManyNotificationTemplatesByName.mockResolvedValue([
+      { body: "hi {{customerName}}", channel: "SMS" },
+    ]);
+    mocks.findShopSettingsUnique.mockResolvedValue({
+      cloudEntitlements: [],
+      shopName: "Loja Teste",
+      smsEnabled: false,
+    });
+    mocks.findCustomerByPhone.mockResolvedValue({
+      phone: "+351910000001",
+      whatsappConsent: true,
+    });
+
+    await notify(app, {
+      context: { customerName: "Ana", recipientPhone: "+351910000001" },
+      eventName: "job_done",
+      recipients: {},
+    });
+
+    expect(mocks.queueNotification).not.toHaveBeenCalled();
   });
 
   it("does not enqueue WhatsApp when the channel is disabled", async () => {

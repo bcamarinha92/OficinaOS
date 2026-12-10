@@ -174,7 +174,7 @@ describe("PUT /api/settings/sms", () => {
     expect(mocks.upsertSmsSettings).toHaveBeenCalled();
   });
 
-  it("rejects without the sms entitlement → 402 (decisão 2026-11-23)", async () => {
+  it("fork hdt: saves the LAN gateway without the sms entitlement", async () => {
     mocks.getSmsSettings.mockResolvedValue({ enabled: true });
     const app = buildApp(fakePrisma({ ...SMS_ROW, cloudEntitlements: [] }));
     const res = await app.inject({
@@ -187,44 +187,8 @@ describe("PUT /api/settings/sms", () => {
       },
       url: "/api/settings/sms",
     });
-    expect(res.statusCode).toBe(402);
-    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
-    expect(mocks.upsertSmsSettings).not.toHaveBeenCalled();
-  });
-
-  it("rejects even disabling without the entitlement → 402", async () => {
-    // O endpoint é todo Pro — a flag fica inerte sem módulo (o outbox
-    // já não envia), por isso nem a gravação passa.
-    mocks.getSmsSettings.mockResolvedValue({ enabled: false });
-    const app = buildApp(fakePrisma({ ...SMS_ROW, cloudEntitlements: [] }));
-    const res = await app.inject({
-      method: "PUT",
-      payload: { enabled: false },
-      url: "/api/settings/sms",
-    });
-    expect(res.statusCode).toBe(402);
-    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
-    expect(mocks.upsertSmsSettings).not.toHaveBeenCalled();
-  });
-
-  it("rejects when the entitlement cache is stale (>24h) → 402", async () => {
-    mocks.getSmsSettings.mockResolvedValue({ enabled: true });
-    const app = buildApp(
-      fakePrisma({
-        ...SMS_ROW,
-        cloudSyncedAt: new Date(Date.now() - 25 * 3600 * 1000),
-      })
-    );
-    const res = await app.inject({
-      method: "PUT",
-      payload: {
-        enabled: true,
-        gatewayUrl: "http://192.168.1.50:8080",
-      },
-      url: "/api/settings/sms",
-    });
-    expect(res.statusCode).toBe(402);
-    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
+    expect(res.statusCode).toBe(200);
+    expect(mocks.upsertSmsSettings).toHaveBeenCalled();
   });
 
   it("does not register any inbound webhook when saving", async () => {
@@ -251,8 +215,7 @@ describe("PUT /api/settings/sms", () => {
 });
 
 describe("POST /api/settings/sms/test", () => {
-  it("rejects the test without the sms entitlement → 402", async () => {
-    // O teste envia uma mensagem real — todo o SMS é Pro.
+  it("fork hdt: sends the test SMS without the sms entitlement", async () => {
     mocks.decryptSmsConfig.mockReturnValue({
       password: "p",
       url: "http://192.168.1.50:8080",
@@ -265,9 +228,8 @@ describe("POST /api/settings/sms/test", () => {
       payload: { phone: "912345678" },
       url: "/api/settings/sms/test",
     });
-    expect(res.statusCode).toBe(402);
-    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
-    expect(mocks.sendSms).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(200);
+    expect(mocks.sendSms).toHaveBeenCalled();
   });
 
   it("fails cleanly when the gateway is not configured", async () => {
@@ -358,9 +320,9 @@ describe("POST /api/public/sms/inbound/:token", () => {
     );
   });
 
-  it("free mode: sms:received returns 200 without processing anything", async () => {
-    // Grátis = só envio — sem entitlement "sms" um texto normal é no-op
-    // total: não toca em consentimento, não grava mensagens e não responde.
+  it("fork hdt: no free mode — inbound is processed without the entitlement", async () => {
+    // O "sms" está sempre ativo: o inbound segue para handleInboundSms
+    // (que trata também o PARAR/STOP).
     const prisma = fakePrisma({ ...SMS_ROW, cloudEntitlements: [] });
     const app = buildApp(prisma);
     const res = await app.inject({
@@ -369,60 +331,7 @@ describe("POST /api/public/sms/inbound/:token", () => {
       url: "/api/public/sms/inbound/tok-abc",
     });
     expect(res.statusCode).toBe(200);
-    expect(mocks.handleInboundSms).not.toHaveBeenCalled();
-    expect(prisma.shopSettings.upsert).not.toHaveBeenCalled();
-    expect(prisma.customer.update).not.toHaveBeenCalled();
-  });
-
-  it("free mode: PARAR/STOP revoga consentimento sem gravar nem responder", async () => {
-    // Opt-out é legal e não pode depender de pagamento — mesmo sem
-    // entitlement a revogação corre (regra do bot Evolution). Só a
-    // revogação: o resto do inbound grátis continua inerte.
-    const prisma = fakePrisma({ ...SMS_ROW, cloudEntitlements: [] });
-    const app = buildApp(prisma);
-    for (const text of ["PARAR", "STOP", "parar"]) {
-      const res = await app.inject({
-        method: "POST",
-        payload: {
-          ...inboundPayload,
-          payload: { ...inboundPayload.payload, message: text },
-        },
-        url: "/api/public/sms/inbound/tok-abc",
-      });
-      expect(res.statusCode).toBe(200);
-    }
-    expect(mocks.handleInboundSms).not.toHaveBeenCalled();
-    expect(prisma.customer.update).toHaveBeenCalledTimes(3);
-    expect(prisma.customer.update).toHaveBeenCalledWith({
-      data: { whatsappConsent: false, whatsappConsentAt: null },
-      where: { id: "c1" },
-    });
-  });
-
-  it("free mode: falha ao revogar PARAR falha o webhook para reentrega", async () => {
-    // A transação legal não confirma meio aplicada: o webhook falha e o
-    // gateway reentrega a mesma mensagem em vez de a perder silenciosamente.
-    const row = { ...SMS_ROW, cloudEntitlements: [] };
-    const prisma = fakePrisma(row);
-    prisma.shopSettings.findUnique
-      .mockResolvedValueOnce(row)
-      .mockRejectedValueOnce(new Error("db down"));
-    const app = buildApp(prisma);
-    const warn = vi.spyOn(app.log, "warn");
-    const res = await app.inject({
-      method: "POST",
-      payload: {
-        ...inboundPayload,
-        payload: { ...inboundPayload.payload, message: "PARAR" },
-      },
-      url: "/api/public/sms/inbound/tok-abc",
-    });
-    expect(res.statusCode).toBe(500);
-    expect(warn).not.toHaveBeenCalledWith(
-      { err: expect.any(Error) },
-      "sms: revogação PARAR falhou"
-    );
-    expect(prisma.customer.update).not.toHaveBeenCalled();
+    expect(mocks.handleInboundSms).toHaveBeenCalled();
   });
 
   it("Pro: PARAR com revogação incompleta falha o webhook para reentrega", async () => {

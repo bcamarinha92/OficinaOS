@@ -908,6 +908,7 @@ export async function getSmsSettings(prisma: PrismaClient) {
     // Todo o SMS é Pro (decisão 2026-11-23) — moduleEnabled reflete o
     // módulo "sms" fresco e a UI mostra o card locked sem ele; o
     // gateway LAN é apenas o fallback do caminho Cloud.
+    // Fork hdt: sempre true — ver LOCALLY_ENABLED_MODULES.
     moduleEnabled: isModuleEnabled(row, "sms"),
   };
 }

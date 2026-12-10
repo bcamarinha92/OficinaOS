@@ -279,7 +279,7 @@ describe("syncSmsInbound", () => {
 });
 
 describe("getSmsDeviceStatus", () => {
-  it("sem entitlement devolve entitled:false sem chamar a Cloud", async () => {
+  it("fork hdt: sem Cloud emparelhada não chama a Cloud (sms sempre ativo)", async () => {
     const prisma = {
       shopSettings: { findUnique: vi.fn(async () => null) },
     } as never;
@@ -287,7 +287,7 @@ describe("getSmsDeviceStatus", () => {
     expect(status).toEqual({
       configured: false,
       device: null,
-      entitled: false,
+      entitled: true,
       reachable: false,
       sendable: false,
     });

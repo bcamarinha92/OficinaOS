@@ -894,7 +894,7 @@ describe("processOutbox", () => {
     );
   });
 
-  it("cancels SMS entries without the sms module (LAN is also Pro)", async () => {
+  it("fork hdt: sends SMS through the LAN gateway without the sms module", async () => {
     mocks.findManyOutboxEntries.mockResolvedValue([
       {
         id: "out-sms2",
@@ -925,51 +925,9 @@ describe("processOutbox", () => {
 
     await processOutbox(prisma);
 
-    expect(mocks.decryptSmsConfig).not.toHaveBeenCalled();
-    expect(mocks.sendSms).not.toHaveBeenCalled();
-    expect(mocks.transitionOutboxEntry).toHaveBeenCalledWith(
-      prisma,
-      "out-sms2",
-      OutboxStatus.QUEUED,
-      expect.objectContaining({
-        error: expect.stringContaining("unavailable"),
-        status: OutboxStatus.CANCELLED,
-      })
-    );
-  });
-
-  it("cancels SMS entries when the module cache is stale (>24h)", async () => {
-    mocks.findManyOutboxEntries.mockResolvedValue([
-      {
-        id: "out-sms-stale",
-        channel: "SMS",
-        recipientPhone: "0912345678",
-        renderedBody: "hi",
-        retryCount: 0,
-      },
-    ]);
-    mocks.findShopSettingsUnique.mockResolvedValue({
-      cloudEntitlements: ["sms"],
-      cloudSyncedAt: new Date(Date.now() - 25 * 60 * 60 * 1000),
-      smsEnabled: true,
-      smsGatewayPasswordEncrypted: "v1:enc",
-      smsGatewayUrl: "http://192.168.1.50:8080",
-      smsGatewayUser: "sms",
-    });
-
-    await processOutbox(prisma);
-
-    expect(mocks.decryptSmsConfig).not.toHaveBeenCalled();
-    expect(mocks.sendSms).not.toHaveBeenCalled();
-    expect(mocks.transitionOutboxEntry).toHaveBeenCalledWith(
-      prisma,
-      "out-sms-stale",
-      OutboxStatus.QUEUED,
-      expect.objectContaining({
-        error: expect.stringContaining("unavailable"),
-        status: OutboxStatus.CANCELLED,
-      })
-    );
+    // Fork hdt: o "sms" está sempre ativo (LOCALLY_ENABLED_MODULES).
+    expect(mocks.decryptSmsConfig).toHaveBeenCalled();
+    expect(mocks.sendSms).toHaveBeenCalled();
   });
 
   it("cancels entries older than 24h instead of sending them", async () => {

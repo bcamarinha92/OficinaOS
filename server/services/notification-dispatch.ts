@@ -262,7 +262,15 @@ async function resolveShopNotificationConfig(prisma: DbClient): Promise<{
       shopName: shop?.shopName ?? "",
       // Com o módulo "sms" a loja envia pela Cloud/device mesmo sem
       // gateway LAN ligado; sem módulo não há SMS em modo nenhum.
-      smsEnabled: smsModule,
+      // Fork hdt: o "sms" está sempre ativo (LOCALLY_ENABLED_MODULES), por
+      // isso exige-se também um transporte — gateway LAN ligado ou Cloud
+      // emparelhada (o mesmo critério do getSmsConfig do outbox).
+      smsEnabled:
+        smsModule &&
+        Boolean(
+          shop?.smsEnabled ||
+            (shop?.cloudApiUrl && shop?.cloudShopTokenEncrypted)
+        ),
       trackingBaseUrl: shop?.trackingBaseUrl ?? null,
       whatsappEnabled: Boolean(shop?.whatsappEnabled) && waModule,
     };
