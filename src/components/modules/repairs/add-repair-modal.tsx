@@ -7,19 +7,26 @@ import ConfirmDiscardDialog from "@/components/ui/confirm-discard-dialog";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { useCurrencySymbol } from "@/hooks/use-format-currency";
 import { useModalEffects } from "@/hooks/use-modal-effects";
 import { REPAIR_CATEGORY_ICONS } from "@/lib/category-display";
 
 export interface RepairFormData {
   basePrice: string;
   category: RepairCategoryType;
+  code: string;
   name: string;
 }
 
-const PRICE_REGEX = /^\d*\.?\d{0,2}$/;
+const PRICE_REGEX = /^\d*([.,]\d{0,2})?$/;
+
+function parseAmount(raw: string): number {
+  return Number.parseFloat(raw.replace(",", "."));
+}
 
 const INITIAL_FORM: RepairFormData = {
   basePrice: "",
+  code: "",
   category: "HARDWARE",
   name: "",
 };
@@ -48,13 +55,15 @@ function isDirty(
   if (editingRepair) {
     return (
       form.name !== editingRepair.name ||
+      form.code !== editingRepair.code ||
       form.category !== (editingRepair.category as RepairCategoryType) ||
-      Number.parseFloat(form.basePrice) !==
+      parseAmount(form.basePrice) !==
         Number.parseFloat(String(editingRepair.defaultPrice))
     );
   }
   return (
     form.name !== INITIAL_FORM.name ||
+    form.code !== INITIAL_FORM.code ||
     form.category !== INITIAL_FORM.category ||
     form.basePrice !== INITIAL_FORM.basePrice
   );
@@ -66,6 +75,7 @@ export default function AddRepairModal({
   onSubmit,
   open,
 }: AddRepairModalProps) {
+  const currencyLabel = useCurrencySymbol();
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
 
@@ -74,6 +84,7 @@ export default function AddRepairModal({
     if (editingRepair) {
       return {
         name: editingRepair.name,
+        code: editingRepair.code,
         category: editingRepair.category as RepairCategoryType,
         basePrice: String(editingRepair.defaultPrice),
       };
@@ -90,6 +101,7 @@ export default function AddRepairModal({
     if (editingRepair) {
       setForm({
         name: editingRepair.name,
+        code: editingRepair.code,
         category: editingRepair.category as RepairCategoryType,
         basePrice: String(editingRepair.defaultPrice),
       });
@@ -105,11 +117,7 @@ export default function AddRepairModal({
       if (key === "name" && value.toString().trim()) {
         setErrors((prev) => ({ ...prev, name: undefined }));
       }
-      if (
-        key === "basePrice" &&
-        value &&
-        Number.parseFloat(String(value)) > 0
-      ) {
+      if (key === "basePrice" && value && parseAmount(String(value)) > 0) {
         setErrors((prev) => ({ ...prev, basePrice: undefined }));
       }
     },
@@ -135,7 +143,7 @@ export default function AddRepairModal({
     if (!form.name.trim()) {
       newErrors.name = t("repair_modal.error_name_required");
     }
-    const priceVal = Number.parseFloat(form.basePrice);
+    const priceVal = parseAmount(form.basePrice);
     if (!form.basePrice || Number.isNaN(priceVal) || priceVal <= 0) {
       newErrors.basePrice = t("repair_modal.error_price_invalid");
     }
@@ -238,6 +246,22 @@ export default function AddRepairModal({
             </div>
 
             <div>
+              <Label className="mb-2 block" htmlFor="repair-code">
+                {t("article_code")}
+              </Label>
+              <Input
+                autoComplete="off"
+                id="repair-code"
+                onChange={(e) => update("code", e.target.value)}
+                placeholder="SRV-000001"
+                value={form.code}
+              />
+              <p className="mt-1 text-on-surface-variant text-xs">
+                {t("article_code_hint")}
+              </p>
+            </div>
+
+            <div>
               <Label className="mb-2 block" htmlFor="repair-name">
                 {t("repair_modal.service_name")}
               </Label>
@@ -268,7 +292,7 @@ export default function AddRepairModal({
               </Label>
               <div className="relative">
                 <span className="absolute start-4 top-1/2 -translate-y-1/2 font-mono text-on-surface-variant text-sm">
-                  {t("currency_eur")}
+                  {currencyLabel}
                 </span>
                 <Input
                   aria-describedby={
@@ -278,7 +302,7 @@ export default function AddRepairModal({
                   autoComplete="off"
                   className="ps-10 font-mono"
                   id="repair-price"
-                  min="0"
+                  inputMode="decimal"
                   onChange={(e) => {
                     const val = e.target.value;
                     if (val === "" || PRICE_REGEX.test(val)) {
@@ -286,8 +310,6 @@ export default function AddRepairModal({
                     }
                   }}
                   placeholder="0"
-                  step="0.01"
-                  type="number"
                   value={form.basePrice}
                 />
                 {errors.basePrice && (

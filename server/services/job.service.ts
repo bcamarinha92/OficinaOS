@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type { Job, PrismaClient } from "@generated/client";
 import { AuditAction, Prisma, type RepairCategory } from "@generated/client";
+import { effectiveDialCode } from "@shared/constants/countries.js";
 import { isImeiCategory } from "@shared/constants/device-categories";
 import type { JobStatusType } from "@shared/constants/job-statuses";
 import {
@@ -10,10 +11,12 @@ import {
   JOB_STATUS_FLOW,
   JobStatus,
 } from "@shared/constants/job-statuses";
+import type { PaymentMethodType } from "@shared/constants/payment-methods";
 import type { RoleType } from "@shared/constants/roles";
 import { Role } from "@shared/constants/roles";
 import { AppError } from "@shared/errors/app-error.js";
 import { buildIntakeDocument } from "@shared/intake-document.js";
+import { describeLoanerDevice } from "@shared/loaner-description.js";
 import type {
   CreateJobInput,
   IntakeRepairItem,
@@ -21,7 +24,7 @@ import type {
   UpdateJobInput,
 } from "@shared/schemas/job.schema";
 import { isValidImei, normalizeImei } from "@shared/utils/imei";
-import { normalizePhone } from "@shared/utils/phone";
+import { normalizePhoneE164 } from "@shared/utils/phone";
 import {
   findMany as auditFindMany,
   findManyWithInclude as auditFindManyWithInclude,
@@ -31,6 +34,7 @@ import {
   upsert as customerUpsert,
   findByNormalizedPhone,
 } from "../repositories/customer.repository.js";
+import { customerJobSelect } from "../repositories/customer-select.js";
 import {
   createBrand,
   findBrandFirst,
@@ -49,13 +53,26 @@ import {
   findUnique as jobFindUnique,
   update as jobUpdate,
 } from "../repositories/job.repository.js";
+import { createPayment as createPaymentRepo } from "../repositories/payment.repository.js";
 import { findShopSettingsUnique } from "../repositories/settings.repository.js";
 import type { DbClient } from "../repositories/types.js";
 import { generateJobCode } from "../utils/job-code.js";
-import { assertJobMutable } from "../utils/job-mutations.js";
+import { deliveryDateFromTerminalTransitions } from "../utils/job-delivery-date.js";
+import {
+  assertJobMutable,
+  isJobInvoiceLocked,
+} from "../utils/job-mutations.js";
 import { logger } from "../utils/logger.js";
 import { toPublicShop } from "../utils/public-shop.js";
 import { createAuditLog } from "./audit.service.js";
+import type { ImportLineageRecordInput } from "./import-lineage.js";
+import { IMPORTED_TERMINAL_AUDIT_KEY } from "./import-utils.js";
+import { resolveIntakeTerms } from "./intake-terms.service.js";
+import { resettleJobIssuanceLock } from "./invoicing.service.js";
+import {
+  assertLoanerAssignable,
+  checkoutLoanerDevice,
+} from "./loaner.service.js";
 import { notify } from "./notification-dispatch.js";
 import {
   computeJobBalance,
@@ -78,6 +95,9 @@ export interface NotifyContext {
 export function computeMargin(job: {
   finalCost: number | { toNumber: () => number };
   partsUsed: Array<{ totalCost: number | { toNumber: () => number } }>;
+  externalRepairs?: Array<{
+    costFinal: number | { toNumber: () => number } | null;
+  }>;
 }): number {
   const finalCost =
     typeof job.finalCost === "number"
@@ -88,7 +108,16 @@ export function computeMargin(job: {
       typeof p.totalCost === "number" ? p.totalCost : p.totalCost.toNumber();
     return s + cost;
   }, 0);
-  return finalCost - partsCost;
+  const externalCost = (job.externalRepairs ?? []).reduce((s, r) => {
+    if (r.costFinal === null) {
+      return s;
+    }
+    return (
+      s +
+      (typeof r.costFinal === "number" ? r.costFinal : r.costFinal.toNumber())
+    );
+  }, 0);
+  return finalCost - partsCost - externalCost;
 }
 
 const VALID_TECH_ROLES: Set<RoleType> = new Set([Role.OWNER, Role.TECHNICIAN]);
@@ -107,8 +136,9 @@ async function validateTechnician(prisma: PrismaClient, technicianId: string) {
 }
 
 const JOB_INCLUDE = {
-  customer: true,
+  customer: { select: customerJobSelect },
   device: { include: { brand: true } },
+  loanerDevice: true,
   notes: {
     include: {
       createdBy: { select: { id: true, name: true, username: true } },
@@ -117,6 +147,10 @@ const JOB_INCLUDE = {
   },
   partsUsed: true,
   partsWaiting: true,
+  externalRepairs: {
+    include: { supplier: { select: { id: true, name: true } } },
+    orderBy: { sentAt: "desc" as const },
+  },
   payments: { select: { amount: true, method: true, createdAt: true } },
   photos: true,
   repairs: { include: { repair: { select: { warrantyDays: true } } } },
@@ -148,11 +182,21 @@ async function seedJobRepairs(
   if (uniqueRepairIds.size !== repairIds.length) {
     throw new AppError("DUPLICATE_REPAIR");
   }
+  const catalogRepairs = repairIds.length
+    ? await prisma.repairCatalog.findMany({
+        select: { code: true, id: true },
+        where: { id: { in: repairIds } },
+      })
+    : [];
+  const codeByRepairId = new Map(catalogRepairs.map((r) => [r.id, r.code]));
   await createJobRepairs(
     prisma,
     repairs.map((repair) => ({
       category: repair.category as RepairCategory,
       createdById: userId,
+      itemCode:
+        (repair.repairId ? codeByRepairId.get(repair.repairId) : undefined) ??
+        "SRV-REPARACAO",
       jobId,
       price: repair.price,
       repairId: repair.repairId ?? null,
@@ -206,9 +250,16 @@ export async function list(prisma: PrismaClient, query: JobListQueryInput) {
   }
 
   const listInclude = {
-    customer: true,
+    customer: { select: customerJobSelect },
     device: { include: { brand: true } },
     technician: { select: { id: true, name: true, username: true } },
+    // Latest open external repair — powers the "Externo — X" badge.
+    externalRepairs: {
+      where: { status: "SENT" as const },
+      select: { supplier: { select: { name: true } } },
+      take: 1,
+      orderBy: { sentAt: "desc" as const },
+    },
   } as const satisfies Prisma.JobInclude;
 
   // List rows never need the heavy/sensitive intake fields — the signature
@@ -253,9 +304,9 @@ export async function getById(prisma: PrismaClient, id: string) {
       {
         jobId: id,
         action: AuditAction.STATUS_CHANGED,
-        toValue: "DELIVERED",
+        toValue: { in: ["DELIVERED", "RETURNED", "CANCELLED"] },
       },
-      { createdAt: true },
+      { createdAt: true, metadata: true, toValue: true },
       { createdAt: "asc" }
     ),
   ]);
@@ -267,7 +318,7 @@ export async function getById(prisma: PrismaClient, id: string) {
   const { balanceDue, paidTotal } = computeJobBalance(job);
   // Delivery time comes from the audit trail — updatedAt shifts on any
   // later edit, which would reset the warranty clock shown to the user.
-  const deliveredAt = deliveredTransitions[0]?.createdAt ?? null;
+  const deliveredAt = deliveryDateFromTerminalTransitions(deliveredTransitions);
   return { ...job, balanceDue, deliveredAt, finalCost, paidTotal };
 }
 
@@ -335,6 +386,8 @@ interface JobSignatureData {
   intakeDocumentHash?: string | null;
   intakeSignatureDataUrl: string | null;
   intakeTermsSnapshot?: Prisma.InputJsonValue;
+  intakeTermsUpdatedAt?: Date | null;
+  intakeTermsVersion?: number | null;
   signedAt?: Date | null;
   signedIp?: string | null;
   signedUserAgent?: string | null;
@@ -343,14 +396,25 @@ interface JobSignatureData {
 
 // In-person signature: the document is rebuilt from the same payload being
 // submitted, so the hash on the job proves what was signed.
-function inPersonSignatureData(input: CreateJobInput): JobSignatureData {
+async function inPersonSignatureData(
+  prisma: PrismaClient,
+  input: CreateJobInput
+): Promise<JobSignatureData> {
   if (!input.intakeSignatureDataUrl || input.signatureSessionToken) {
     return { intakeSignatureDataUrl: input.intakeSignatureDataUrl ?? null };
   }
+  // intakeTermsText do payload é deliberadamente ignorado: o texto legal
+  // vem das definições da loja no servidor, na língua pedida para a ficha.
+  const terms = await resolveIntakeTerms(prisma, input.intakeLocale);
+  if (input.intakeTermsVersion !== terms.version) {
+    throw new AppError("SIGNATURE_STALE");
+  }
+  const shopSettings = await findShopSettingsUnique(prisma);
   const document = buildIntakeDocument(
     input,
-    input.intakeTermsText ?? "",
-    input.intakeLocale ?? "pt"
+    terms.text,
+    terms.locale,
+    shopSettings?.currency ?? undefined
   );
   return {
     intakeSignatureDataUrl: input.intakeSignatureDataUrl,
@@ -359,6 +423,8 @@ function inPersonSignatureData(input: CreateJobInput): JobSignatureData {
       document,
       input.intakeSignatureDataUrl
     ),
+    intakeTermsUpdatedAt: terms.updatedAt,
+    intakeTermsVersion: terms.version,
     signedAt: new Date(),
     signedVia: "in_person",
   };
@@ -383,10 +449,25 @@ async function remoteSignatureData(
     intakeSignatureDataUrl: session.signatureDataUrl,
     intakeTermsSnapshot: session.snapshot as unknown as Prisma.InputJsonValue,
     intakeDocumentHash: session.documentHash,
+    intakeTermsUpdatedAt: session.intakeTermsUpdatedAt,
+    intakeTermsVersion: session.intakeTermsVersion,
     signedAt: session.signedAt,
     signedVia: "remote",
     signedIp: session.signerIp,
     signedUserAgent: session.signerUserAgent,
+  };
+}
+
+/** Loaner fields for the create payload — a linked fleet unit implies the
+ * loan happened, so the flag/note are never persisted dishonestly. */
+function loanerCreateFields(
+  input: CreateJobInput,
+  checkout: Awaited<ReturnType<typeof checkoutLoanerDevice>> | null
+) {
+  return {
+    hasLoanerDevice: input.hasLoanerDevice || Boolean(checkout),
+    loanerDevice: checkout?.connect,
+    loanerNote: checkout?.note ?? input.loanerNote ?? null,
   };
 }
 
@@ -396,6 +477,11 @@ export async function create(
   userId: string,
   notifyCtx: NotifyContext
 ) {
+  // Signature provenance — the signature is bound to the document the
+  // customer saw: a remote session carries the frozen snapshot (and its
+  // signer IP/user-agent), in-person signing snapshots the ficha being
+  // submitted. Either way the hash on the job proves the document.
+  const signatureData = await inPersonSignatureData(prisma, input);
   if (input.warrantyForJobId) {
     const warrantyJob = await findUniqueWithCustomer(
       prisma,
@@ -415,6 +501,8 @@ export async function create(
     phone: string;
     email: string | null;
   };
+  let customerCorrections: { email?: string; id: string; name: string } | null =
+    null;
 
   if (input.customerId) {
     const found = await customerFindUnique(prisma, input.customerId);
@@ -423,20 +511,9 @@ export async function create(
     }
     customer = found;
   } else {
-    const email = input.customerEmail?.trim() || null;
-    customer = await customerUpsert(
-      prisma,
-      { phone: input.customerPhone },
-      {
-        name: input.customerName,
-        ...(email ? { email } : {}),
-      },
-      {
-        email,
-        name: input.customerName,
-        phone: input.customerPhone,
-      }
-    );
+    const resolution = await resolveCustomerByPhone(prisma, input);
+    customer = resolution.customer;
+    customerCorrections = resolution.corrections;
   }
 
   let brandId = input.deviceBrandId;
@@ -462,16 +539,22 @@ export async function create(
 
   const { accessCode, jobCode } = await generateJobCode(prisma);
 
-  // Signature provenance — the signature is bound to the document the
-  // customer saw: a remote session carries the frozen snapshot (and its
-  // signer IP/user-agent), in-person signing snapshots the ficha being
-  // submitted. Either way the hash on the job proves the document.
-  const signatureData = inPersonSignatureData(input);
-
   const job = await prisma.$transaction(async (tx) => {
     // Throws SIGNATURE_STALE when the ficha drifted since the link was
     // created — the customer must sign a fresh document.
     const remoteData = await remoteSignatureData(tx, input);
+
+    // Só dentro da transação, depois de todas as validações (IMEI,
+    // assinatura e afins): se a criação falhar, o rollback desfaz também a
+    // correção — uma admissão rejeitada nunca altera a ficha.
+    customer = await applyIntakeCorrections(tx, customer, customerCorrections);
+
+    // Fleet unit checkout — the row lock serializes simultaneous intakes so
+    // the same unit can never be handed out twice at once.
+    const checkout = input.loanerDeviceId
+      ? await checkoutLoanerDevice(tx, input.loanerDeviceId, input.loanerNote)
+      : null;
+
     const created = await jobCreateJob(
       tx,
       {
@@ -486,8 +569,7 @@ export async function create(
         customer: { connect: { id: customer.id } },
         imei: deviceIdentifier,
         depositAmount: input.depositAmount ?? null,
-        hasLoanerDevice: input.hasLoanerDevice ?? false,
-        loanerNote: input.loanerNote ?? null,
+        ...loanerCreateFields(input, checkout),
         device: { connect: { id: device.id } },
         estimatedCost: input.estimatedCost,
         estimatedDate: input.estimatedDate
@@ -543,17 +625,102 @@ export async function create(
   return { ...(fullJob ?? job), finalCost: computeFinalCost(fullJob ?? job) };
 }
 
+/**
+ * Customer resolution for the normal creation path: E.164 with the shop's
+ * dial code (issue #77). Quick-intake sends the national number as typed —
+ * without the normalized lookup a customer already registered with the
+ * country code would get a second record.
+ */
+type IntakeCorrections = { email?: string; id: string; name: string } | null;
+
+async function applyIntakeCorrections(
+  tx: Prisma.TransactionClient,
+  customer: { email: string | null; id: string; name: string; phone: string },
+  corrections: IntakeCorrections
+) {
+  if (!corrections) {
+    return customer;
+  }
+  return await tx.customer.update({
+    data: {
+      name: corrections.name,
+      ...(corrections.email ? { email: corrections.email } : {}),
+    },
+    where: { id: corrections.id },
+  });
+}
+
+async function resolveCustomerByPhone(
+  prisma: PrismaClient,
+  input: {
+    customerEmail?: string | undefined;
+    customerName: string;
+    customerPhone: string;
+  }
+) {
+  const settings = await prisma.shopSettings.findUnique({
+    select: { countryCode: true },
+    where: { id: "default" },
+  });
+  const dial = effectiveDialCode(settings?.countryCode);
+  const phone = normalizePhoneE164(input.customerPhone, dial);
+  const existing = await findByNormalizedPhone(
+    prisma,
+    phone,
+    dial,
+    input.customerPhone.replace(/\D/g, "")
+  );
+  const email = input.customerEmail?.trim() || null;
+  if (existing) {
+    // A correção não se grava aqui: a admissão ainda pode ser rejeitada
+    // (IMEI inválido e afins) e uma ficha alterada por uma reparação que
+    // não entrou é efeito lateral indevido. O chamador aplica-a depois das
+    // validações, já com a criação garantida.
+    return {
+      corrections: {
+        email: email ?? undefined,
+        id: existing.id,
+        name: input.customerName,
+      },
+      customer: {
+        email,
+        id: existing.id,
+        name: existing.name,
+        phone: existing.phone,
+      },
+    };
+  }
+  return {
+    corrections: null,
+    customer: await customerUpsert(
+      prisma,
+      { phone },
+      {
+        name: input.customerName,
+        ...(email ? { email } : {}),
+      },
+      {
+        email,
+        name: input.customerName,
+        phone,
+      }
+    ),
+  };
+}
+
 const GENERIC_IMPORT_BRAND = "Outra";
 
 export interface ImportedJobInput {
   createdAt?: string;
   customerEmail?: string;
+  customerId?: string;
   customerName: string;
   customerPhone: string;
   deliveredAt?: string;
   deviceBrand?: string;
   deviceModel: string;
   externalRef?: string;
+  importRowNo?: number;
   jobCode?: string;
   problem: string;
   status?: JobStatusType;
@@ -564,84 +731,139 @@ export interface ImportedJobInput {
  * normal creation path pieces — normalized-phone customer match,
  * case-insensitive brand, device upsert — but skips signatures and
  * notifications, and carries the legacy dates over: the job's createdAt and,
- * for DELIVERED history, a STATUS_CHANGED audit row stamped at deliveredAt
+ * for delivered history, a STATUS_CHANGED audit row stamped at deliveredAt
  * so the export's deliveredAt round-trips.
  */
-export function createImportedJob(
-  prisma: PrismaClient,
+export async function createImportedJobInTransaction(
+  tx: Prisma.TransactionClient,
   input: ImportedJobInput,
-  userId: string
+  userId: string,
+  lineageSink?: ImportLineageRecordInput[]
 ) {
   const status = input.status ?? "DELIVERED";
   const createdAt = input.createdAt ? new Date(input.createdAt) : undefined;
   const deliveredAt = input.deliveredAt ? new Date(input.deliveredAt) : null;
 
-  return prisma.$transaction(async (tx) => {
-    const customer =
-      (await findByNormalizedPhone(tx, normalizePhone(input.customerPhone))) ??
+  // E.164 com o indicativo da loja (issue #77) — o lookup deduz o mesmo
+  // indicativo nas linhas legadas escritas sem ele.
+  const importSettings = await tx.shopSettings.findUnique({
+    select: { countryCode: true },
+    where: { id: "default" },
+  });
+  const importDial = effectiveDialCode(importSettings?.countryCode);
+  const importPhone = normalizePhoneE164(input.customerPhone, importDial);
+  const customer = input.customerId
+    ? await tx.customer.findUniqueOrThrow({
+        where: { id: input.customerId },
+      })
+    : ((await findByNormalizedPhone(
+        tx,
+        importPhone,
+        importDial,
+        input.customerPhone.replace(/\D/g, "")
+      )) ??
       (await tx.customer.create({
         data: {
           name: input.customerName.trim(),
-          phone: input.customerPhone.trim(),
+          phone: importPhone,
           email: input.customerEmail?.trim() || null,
         },
-      }));
+      })));
 
-    const brandName = input.deviceBrand?.trim() || GENERIC_IMPORT_BRAND;
-    const brand =
-      (await findBrandFirst(tx, {
-        name: { equals: brandName, mode: "insensitive" },
-      })) ?? (await createBrand(tx, { name: brandName }));
+  const brandName = input.deviceBrand?.trim() || GENERIC_IMPORT_BRAND;
+  const existingBrand = await findBrandFirst(tx, {
+    name: { equals: brandName, mode: "insensitive" },
+  });
+  const brand = existingBrand ?? (await createBrand(tx, { name: brandName }));
+  const rowNo = input.importRowNo ?? 0;
+  if (!existingBrand) {
+    lineageSink?.push({
+      action: "create",
+      entity: "brand",
+      recordId: brand.id,
+      rowNo,
+      snapshot: { name: brand.name },
+    });
+  }
 
-    const device = await upsertDevice(
-      tx,
-      { brandId_model: { brandId: brand.id, model: input.deviceModel } },
-      {},
-      {
-        brand: { connect: { id: brand.id } },
-        model: input.deviceModel,
-        category: null,
-      }
-    );
-
-    const jobCode =
-      input.jobCode ?? (await generateJobCode(tx as PrismaClient)).jobCode;
-    const accessCode = crypto.randomBytes(8).toString("hex");
-
-    const job = await tx.job.create({
-      data: {
-        jobCode,
-        accessCode,
-        externalRef: input.externalRef ?? null,
-        customerId: customer.id,
-        deviceId: device.id,
-        reportedProblem: input.problem.trim(),
-        status,
-        createdById: userId,
-        ...(createdAt ? { createdAt } : {}),
+  const deviceKey = {
+    brandId_model: { brandId: brand.id, model: input.deviceModel },
+  };
+  const existingDevice = await tx.device.findUnique({ where: deviceKey });
+  const device = existingDevice
+    ? existingDevice
+    : await upsertDevice(
+        tx,
+        deviceKey,
+        {},
+        {
+          brand: { connect: { id: brand.id } },
+          model: input.deviceModel,
+          category: null,
+        }
+      );
+  if (!existingDevice) {
+    lineageSink?.push({
+      action: "create",
+      entity: "device",
+      recordId: device.id,
+      rowNo,
+      snapshot: {
+        brandId: device.brandId,
+        category: device.category,
+        model: device.model,
       },
     });
+  }
 
-    await createAuditLog(tx, {
-      action: AuditAction.JOB_CREATED,
-      jobId: job.id,
-      toValue: jobCode,
-      userId,
+  const jobCode =
+    input.jobCode ?? (await generateJobCode(tx as PrismaClient)).jobCode;
+  const accessCode = crypto.randomBytes(16).toString("hex");
+
+  const job = await tx.job.create({
+    data: {
+      jobCode,
+      accessCode,
+      externalRef: input.externalRef ?? null,
+      customerId: customer.id,
+      deviceId: device.id,
+      reportedProblem: input.problem.trim(),
+      status,
+      createdById: userId,
       ...(createdAt ? { createdAt } : {}),
-    });
-
-    if ((status === "DELIVERED" || deliveredAt) && deliveredAt) {
-      await createAuditLog(tx, {
-        action: AuditAction.STATUS_CHANGED,
-        jobId: job.id,
-        toValue: "DELIVERED",
-        userId,
-        createdAt: deliveredAt,
-      });
-    }
-
-    return job;
+    },
   });
+
+  await createAuditLog(tx, {
+    action: AuditAction.JOB_CREATED,
+    jobId: job.id,
+    toValue: jobCode,
+    userId,
+    ...(createdAt ? { createdAt } : {}),
+  });
+
+  if (deliveredAt) {
+    await createAuditLog(tx, {
+      action: AuditAction.STATUS_CHANGED,
+      jobId: job.id,
+      metadata: { [IMPORTED_TERMINAL_AUDIT_KEY]: true },
+      toValue: status,
+      userId,
+      createdAt: deliveredAt,
+    });
+  }
+
+  return job;
+}
+
+export function createImportedJob(
+  prisma: PrismaClient,
+  input: ImportedJobInput,
+  userId: string
+) {
+  return prisma.$transaction((tx) =>
+    createImportedJobInTransaction(tx, input, userId)
+  );
 }
 
 const UPDATE_SPECIAL_FIELDS = new Set([
@@ -664,6 +886,7 @@ function buildJobUpdateData(
     estimatedDate,
     imei,
     intakeChecklist,
+    loanerDeviceId,
     technicianId,
     ...rest
   } = input;
@@ -696,14 +919,207 @@ function buildJobUpdateData(
     data.technician = { connect: { id: technicianId } };
   }
 
+  // Re-linking a unit opens a fresh loan — a stale return stamp would make
+  // the new loan look already closed. Disconnecting keeps the stamp: an open
+  // loan can't be disconnected at all (guarded in update()), so a surviving
+  // stamp is a true record of when the unit came back.
+  if (loanerDeviceId === null) {
+    data.loanerDevice = { disconnect: true };
+  } else if (loanerDeviceId) {
+    data.loanerDevice = { connect: { id: loanerDeviceId } };
+    data.loanerReturnedAt = null;
+  }
+
   return data;
+}
+
+// The resulting loan state — a linked fleet unit *is* a loan, so the flag
+// can never contradict it and an open loan can't be silently disconnected
+// (the unit must be marked returned first, which leaves an audit trail).
+function validateLoanerUpdate(
+  job: Pick<Job, "hasLoanerDevice" | "loanerDeviceId" | "loanerReturnedAt">,
+  input: UpdateJobInput,
+  data: Prisma.JobUpdateInput
+): { error: "VALIDATION_ERROR"; errors: Record<string, string[]> } | null {
+  const linkedAfter =
+    input.loanerDeviceId === undefined
+      ? job.loanerDeviceId
+      : input.loanerDeviceId;
+  if (
+    input.loanerDeviceId === null &&
+    job.loanerDeviceId &&
+    !job.loanerReturnedAt
+  ) {
+    return {
+      error: "VALIDATION_ERROR",
+      errors: { loanerDeviceId: ["validations.loaner_disconnect_open"] },
+    };
+  }
+  if (linkedAfter && input.hasLoanerDevice === false) {
+    return {
+      error: "VALIDATION_ERROR",
+      errors: { hasLoanerDevice: ["validations.loaner_flag_linked"] },
+    };
+  }
+  if (
+    linkedAfter &&
+    input.hasLoanerDevice === undefined &&
+    !job.hasLoanerDevice
+  ) {
+    data.hasLoanerDevice = true;
+  }
+  return null;
+}
+
+// Fleet reassignment — same serialization as intake: the unit row is locked
+// before the availability check runs. A new unit means a new printable
+// identity: an omitted note always regenerates from the fleet row (a custom
+// note comes in the same PATCH).
+async function applyLoanerReassignment(
+  tx: DbClient,
+  input: UpdateJobInput,
+  jobId: string,
+  data: Prisma.JobUpdateInput
+) {
+  if (!input.loanerDeviceId) {
+    return;
+  }
+  await tx.$queryRaw`SELECT "id" FROM "loaner_devices" WHERE "id" = ${input.loanerDeviceId} FOR UPDATE`;
+  await assertLoanerAssignable(tx, input.loanerDeviceId, jobId);
+  if (input.loanerNote !== undefined) {
+    return;
+  }
+  const device = await tx.loanerDevice.findUniqueOrThrow({
+    where: { id: input.loanerDeviceId },
+  });
+  data.loanerNote = describeLoanerDevice(device);
+}
+
+// A unit swap isn't a physical return, but it does free the previous unit —
+// record which units were detached/attached or the fleet loses the trail.
+async function auditLoanerUnitChange(
+  prisma: DbClient,
+  job: Pick<Job, "loanerDeviceId">,
+  input: UpdateJobInput,
+  jobId: string,
+  userId: string
+) {
+  if (
+    input.loanerDeviceId === undefined ||
+    input.loanerDeviceId === (job.loanerDeviceId ?? null)
+  ) {
+    return;
+  }
+  await createAuditLog(prisma, {
+    action: AuditAction.JOB_UPDATED,
+    fromValue: job.loanerDeviceId ?? undefined,
+    jobId,
+    note: "Loaner unit changed",
+    toValue: input.loanerDeviceId ?? undefined,
+    userId,
+  });
+}
+
+export interface AssignAccess {
+  canAssign: boolean;
+  canSelfAssign: boolean;
+}
+
+const NO_ASSIGN_ACCESS: AssignAccess = {
+  canAssign: false,
+  canSelfAssign: false,
+};
+
+// jobs:assign may set any technician; jobs:selfAssign may only claim an
+// unassigned job for the caller.
+function assertAssignmentAllowed(
+  currentTechnicianId: string | null,
+  nextTechnicianId: string | null | undefined,
+  userId: string,
+  access: AssignAccess
+) {
+  if (
+    nextTechnicianId === undefined ||
+    nextTechnicianId === currentTechnicianId ||
+    access.canAssign
+  ) {
+    return null;
+  }
+  const isSelfClaim =
+    access.canSelfAssign &&
+    currentTechnicianId === null &&
+    nextTechnicianId === userId;
+  return isSelfClaim ? null : { error: "FORBIDDEN" as const };
+}
+
+// Compare-and-set on the technician the permission check was made against:
+// the row lock serializes concurrent edits, and a changed value aborts.
+async function lockTechnicianSnapshot(
+  tx: DbClient,
+  jobId: string,
+  checkedTechnicianId: string | null
+) {
+  const { count } = await tx.job.updateMany({
+    where: { id: jobId, technicianId: checkedTechnicianId },
+    data: { updatedAt: new Date() },
+  });
+  if (count === 0) {
+    throw new AppError("CONFLICT");
+  }
+}
+
+async function checkTechnicianChange(
+  prisma: PrismaClient,
+  currentTechnicianId: string | null,
+  nextTechnicianId: string | null | undefined,
+  userId: string,
+  access: AssignAccess
+) {
+  const assignError = assertAssignmentAllowed(
+    currentTechnicianId,
+    nextTechnicianId,
+    userId,
+    access
+  );
+  if (assignError || !nextTechnicianId) {
+    return assignError;
+  }
+  return await validateTechnician(prisma, nextTechnicianId);
+}
+
+/** Campos financeiros escrevem-se só com a reparação ainda mutável sob
+ * o lock da linha — uma emissão reclamada depois da verificação externa
+ * é aqui recusada. Edições não financeiras seguem livres. */
+async function assertFinanciallyMutableInTx(
+  tx: {
+    $executeRaw: (
+      strings: TemplateStringsArray,
+      ...values: unknown[]
+    ) => Promise<number>;
+  },
+  input: Record<string, unknown>,
+  id: string
+): Promise<void> {
+  if (!("estimatedCost" in input || "depositAmount" in input)) {
+    return;
+  }
+  const stillOpen = await tx.$executeRaw`
+    UPDATE "jobs" SET "updatedAt" = "updatedAt"
+    WHERE "id" = ${id}
+      AND "invoiceDocId" IS NULL
+      AND "invoiceIssuingAt" IS NULL
+  `;
+  if (stillOpen === 0) {
+    throw new AppError("JOB_INVOICED");
+  }
 }
 
 export async function update(
   prisma: PrismaClient,
   id: string,
   input: UpdateJobInput,
-  userId: string
+  userId: string,
+  assignAccess: AssignAccess = NO_ASSIGN_ACCESS
 ) {
   const job = await findUniqueSimple(prisma, id);
   if (!job) {
@@ -713,12 +1129,30 @@ export async function update(
   if (mutabilityError) {
     return mutabilityError;
   }
-
-  if (input.technicianId !== undefined && input.technicianId !== null) {
-    const validation = await validateTechnician(prisma, input.technicianId);
-    if (validation) {
-      return validation;
+  // T6 — reparação faturada: campos financeiros congelados (o documento
+  // fiscal já saiu); estado, notas e restantes dados continuam editáveis.
+  if (
+    isJobInvoiceLocked(job) &&
+    (input.estimatedCost !== undefined || input.depositAmount !== undefined)
+  ) {
+    const resettled = await resettleJobIssuanceLock(prisma, job);
+    if (resettled !== "mutable") {
+      if (resettled === "unknown") {
+        throw new AppError("INVOICE_CONFIRMING");
+      }
+      return { error: "JOB_INVOICED" as const };
     }
+  }
+
+  const technicianError = await checkTechnicianChange(
+    prisma,
+    job.technicianId ?? null,
+    input.technicianId,
+    userId,
+    assignAccess
+  );
+  if (technicianError) {
+    return technicianError;
   }
 
   let deviceCategory: string | null | undefined;
@@ -740,38 +1174,57 @@ export async function update(
 
   const { technicianId } = input;
 
-  const updated = await jobUpdate(prisma, id, data, JOB_INCLUDE);
-
-  if (
-    technicianId !== undefined &&
-    technicianId !== (job.technicianId ?? undefined)
-  ) {
-    await createAuditLog(prisma, {
-      action: AuditAction.TECHNICIAN_ASSIGNED,
-      fromValue: job.technicianId ?? undefined,
-      jobId: id,
-      toValue: technicianId ?? "unassigned",
-      userId,
-    });
+  const loanerError = validateLoanerUpdate(job, input, data);
+  if (loanerError) {
+    return loanerError;
   }
 
-  const costFieldsChanged =
-    "estimatedCost" in input || "depositAmount" in input;
-  if (costFieldsChanged) {
-    await createAuditLog(prisma, {
-      action: AuditAction.COST_UPDATED,
-      jobId: id,
-      note: "Cost fields updated",
-      userId,
-    });
-  } else if (hasNonSpecialFieldChanges(input) || technicianId !== undefined) {
-    await createAuditLog(prisma, {
-      action: AuditAction.JOB_UPDATED,
-      jobId: id,
-      note: "Job fields updated",
-      userId,
-    });
-  }
+  const updated = await prisma.$transaction(async (tx) => {
+    // Campos financeiros escrevem-se só com a reparação ainda mutável sob
+    // o lock da linha — uma emissão reclamada depois da verificação
+    // externa é aqui recusada. Edições não financeiras seguem livres.
+    await assertFinanciallyMutableInTx(tx, input, id);
+    if (technicianId !== undefined) {
+      await lockTechnicianSnapshot(tx, id, job.technicianId ?? null);
+    }
+    await applyLoanerReassignment(tx, input, id, data);
+    const updatedJob = await jobUpdate(tx, id, data, JOB_INCLUDE);
+
+    if (
+      technicianId !== undefined &&
+      technicianId !== (job.technicianId ?? undefined)
+    ) {
+      await createAuditLog(tx, {
+        action: AuditAction.TECHNICIAN_ASSIGNED,
+        fromValue: job.technicianId ?? undefined,
+        jobId: id,
+        toValue: technicianId ?? "unassigned",
+        userId,
+      });
+    }
+
+    await auditLoanerUnitChange(tx, job, input, id, userId);
+
+    const costFieldsChanged =
+      "estimatedCost" in input || "depositAmount" in input;
+    if (costFieldsChanged) {
+      await createAuditLog(tx, {
+        action: AuditAction.COST_UPDATED,
+        jobId: id,
+        note: "Cost fields updated",
+        userId,
+      });
+    } else if (hasNonSpecialFieldChanges(input) || technicianId !== undefined) {
+      await createAuditLog(tx, {
+        action: AuditAction.JOB_UPDATED,
+        jobId: id,
+        note: "Job fields updated",
+        userId,
+      });
+    }
+
+    return updatedJob;
+  });
 
   return { ...updated, finalCost: computeFinalCost(updated) };
 }
@@ -821,10 +1274,72 @@ async function validateCancellation(
 interface TransitionArgs {
   fromStatus: string;
   newStatus: JobStatusType;
+  payment?: { amount: number; method: PaymentMethodType };
   reason?: string;
   techAssigned: boolean;
   updateData: Prisma.JobUpdateInput;
   userId: string;
+}
+
+// Runs inside the transition transaction under the job lock: refuses
+// delivery while an external repair is still out (a send created
+// concurrently is seen or blocked instead of racing past), and records an
+// optional handover payment against the locked balance — atomically with
+// the status change, so a refused delivery leaves nothing behind.
+async function assertHandover(
+  tx: Prisma.TransactionClient,
+  id: string,
+  userId: string,
+  payment?: { amount: number; method: PaymentMethodType }
+) {
+  const openExternal = await tx.externalRepair.findFirst({
+    where: { jobId: id, status: "SENT" },
+    select: { id: true },
+  });
+  if (openExternal) {
+    throw new AppError("CONFLICT_STATUS_TRANSITION", {
+      blockedBy: "EXTERNAL_REPAIR_OPEN",
+    });
+  }
+  if (!payment) {
+    return;
+  }
+  const balanceJob = await tx.job.findUnique({
+    where: { id },
+    select: {
+      depositAmount: true,
+      invoiceDiscountCents: true,
+      payments: { select: { amount: true } },
+      partsUsed: { select: { totalCost: true } },
+      repairs: { select: { price: true } },
+    },
+  });
+  if (!balanceJob) {
+    throw new AppError("JOB_NOT_FOUND");
+  }
+  const { balanceDue } = computeJobBalance(balanceJob);
+  if (payment.amount > balanceDue) {
+    throw new AppError("PAYMENT_EXCEEDS_BALANCE", { balanceDue });
+  }
+  const created = await createPaymentRepo(tx, {
+    amount: payment.amount,
+    job: { connect: { id } },
+    method: payment.method,
+    note: null,
+    reference: null,
+    createdBy: { connect: { id: userId } },
+  });
+  await createAuditLog(tx, {
+    action: AuditAction.PAYMENT_ADDED,
+    jobId: id,
+    metadata: {
+      autoSource: "DELIVERY",
+      method: payment.method,
+      paymentId: created.id,
+    },
+    toValue: `${payment.amount} ${payment.method}`,
+    userId,
+  });
 }
 
 async function applyTransition(
@@ -840,12 +1355,43 @@ async function applyTransition(
       await tx.$queryRaw`SELECT "id" FROM "jobs" WHERE "id" = ${id} FOR UPDATE`;
       const fresh = await tx.job.findUnique({
         where: { id },
-        select: { status: true },
+        select: {
+          invoiceDocId: true,
+          invoiceIssuingAt: true,
+          status: true,
+        },
       });
       if (!fresh || fresh.status !== args.fromStatus) {
         throw new AppError("CONFLICT_STATUS_TRANSITION");
       }
 
+      if (args.newStatus === JobStatus.CANCELLED && isJobInvoiceLocked(fresh)) {
+        throw new AppError("JOB_INVOICED");
+      }
+
+      if (args.newStatus === JobStatus.DELIVERED) {
+        await assertHandover(tx, id, args.userId, args.payment);
+      }
+
+      if (args.newStatus === JobStatus.CANCELLED) {
+        const linked = await tx.jobPart.findMany({
+          select: { tradeInId: true },
+          where: { jobId: id, tradeInId: { not: null } },
+        });
+        const tradeInIds = linked
+          .map((part) => part.tradeInId)
+          .filter((value): value is string => Boolean(value));
+        if (tradeInIds.length > 0) {
+          await tx.tradeIn.updateMany({
+            data: { status: "PURCHASED" },
+            where: { id: { in: tradeInIds }, status: "SOLD" },
+          });
+        }
+      }
+
+      if (args.newStatus === JobStatus.CANCELLED) {
+        args.updateData.cancelledAt = new Date();
+      }
       const updatedJob = await jobUpdate(tx, id, args.updateData, JOB_INCLUDE);
 
       await createAuditLog(tx, {
@@ -871,15 +1417,26 @@ async function applyTransition(
       return updatedJob;
     });
   } catch (error) {
+    if (error instanceof AppError && error.code === "JOB_INVOICED") {
+      return { error: "JOB_INVOICED" as const };
+    }
     if (
       error instanceof AppError &&
       error.code === "CONFLICT_STATUS_TRANSITION"
     ) {
       const current = await findUniqueSimple(prisma, id);
+      const flow = current
+        ? (JOB_STATUS_FLOW[current.status as JobStatusType] ?? [])
+        : [];
+      // An open external repair blocks DELIVERED specifically — advertising
+      // it as an allowed alternative would contradict the refusal.
+      const blockedBy = (error.details as { blockedBy?: string } | undefined)
+        ?.blockedBy;
       return {
-        allowedTransitions: current
-          ? (JOB_STATUS_FLOW[current.status as JobStatusType] ?? [])
-          : [],
+        allowedTransitions:
+          blockedBy === "EXTERNAL_REPAIR_OPEN"
+            ? flow.filter((s) => s !== JobStatus.DELIVERED)
+            : flow,
         currentStatus: current?.status,
         error: "CONFLICT_STATUS_TRANSITION" as const,
       };
@@ -889,10 +1446,15 @@ async function applyTransition(
 }
 
 function buildTransitionUpdateData(
-  job: { status: string; technicianId: string | null },
+  job: {
+    hasLoanerDevice: boolean;
+    status: string;
+    technicianId: string | null;
+  },
   newStatus: JobStatusType,
   userId: string,
   options?: {
+    loanerReturned?: boolean;
     reason?: string;
     actualLaborHours?: number;
     qcChecklist?: Record<string, "ok" | "fail" | null>;
@@ -918,6 +1480,17 @@ function buildTransitionUpdateData(
     }
   }
 
+  // The unit physically came back as the customer picks up (DELIVERED) or
+  // takes the device unrepaired (RETURNED). Unchecked stays "out" — the
+  // customer may return it later via the loaners board.
+  if (
+    options?.loanerReturned &&
+    job.hasLoanerDevice &&
+    (newStatus === JobStatus.DELIVERED || newStatus === JobStatus.RETURNED)
+  ) {
+    updateData.loanerReturnedAt = new Date();
+  }
+
   const techAssigned = newStatus === JobStatus.IN_REPAIR && !job.technicianId;
   if (techAssigned) {
     updateData.technician = { connect: { id: userId } };
@@ -933,6 +1506,8 @@ export async function transitionStatus(
   userId: string,
   notifyCtx: NotifyContext,
   options?: {
+    loanerReturned?: boolean;
+    payment?: { amount: number; method: PaymentMethodType };
     reason?: string;
     requestingRole: RoleType;
     actualLaborHours?: number;
@@ -945,6 +1520,9 @@ export async function transitionStatus(
   }
 
   if (newStatus === JobStatus.CANCELLED) {
+    if (isJobInvoiceLocked(job)) {
+      return { error: "JOB_INVOICED" as const };
+    }
     const cancelCheck = await validateCancellation(
       prisma,
       job,
@@ -970,6 +1548,12 @@ export async function transitionStatus(
     };
   }
 
+  // A handover payment only makes sense on the DELIVERED transition —
+  // anywhere else it would record money against a job still in progress.
+  if (options?.payment && newStatus !== JobStatus.DELIVERED) {
+    return { error: "VALIDATION_ERROR" as const };
+  }
+
   const { updateData, techAssigned } = buildTransitionUpdateData(
     job,
     newStatus,
@@ -980,6 +1564,7 @@ export async function transitionStatus(
   const applied = await applyTransition(prisma, id, {
     fromStatus: job.status,
     newStatus,
+    payment: options?.payment,
     reason: options?.reason,
     techAssigned,
     updateData,
@@ -1007,6 +1592,21 @@ export async function transitionStatus(
         { err, eventName: templateName, jobId: id },
         "notify dispatch failed"
       );
+    });
+  }
+
+  // The stamped return is its own audit event — the STATUS_CHANGED row only
+  // proves the job moved, not that the unit came back.
+  if (
+    options?.loanerReturned &&
+    job.hasLoanerDevice &&
+    (newStatus === JobStatus.DELIVERED || newStatus === JobStatus.RETURNED)
+  ) {
+    await createAuditLog(prisma, {
+      action: AuditAction.LOANER_RETURNED,
+      jobId: id,
+      toValue: job.loanerDeviceId ?? job.loanerNote ?? undefined,
+      userId,
     });
   }
 
@@ -1129,7 +1729,7 @@ async function buildJobLookupPayload(
     auditFindMany(
       prisma,
       { jobId, action: AuditAction.STATUS_CHANGED },
-      { fromValue: true, toValue: true, createdAt: true },
+      { fromValue: true, toValue: true, createdAt: true, metadata: true },
       { createdAt: "asc" }
     ),
     findShopSettingsUnique(prisma),
@@ -1142,8 +1742,11 @@ async function buildJobLookupPayload(
   const num = (v: number | { toNumber: () => number }) =>
     typeof v === "number" ? v : v.toNumber();
 
-  const deliveredAt =
-    statusTransitions.find((t) => t.toValue === "DELIVERED")?.createdAt ?? null;
+  const deliveredAt = deliveryDateFromTerminalTransitions(
+    statusTransitions.filter((t) =>
+      ["DELIVERED", "RETURNED", "CANCELLED"].includes(t.toValue ?? "")
+    )
+  );
   const defaultWarrantyDays = shopSettings?.defaultWarrantyDays ?? 30;
   const warranty = {
     deliveredAt,

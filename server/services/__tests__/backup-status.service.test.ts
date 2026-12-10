@@ -1,8 +1,10 @@
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   readFile: vi.fn(),
   readdir: vi.fn(),
+  env: { UPLOAD_DIR: "/tmp/uploads-test" } as Record<string, string>,
 }));
 
 vi.mock("node:fs", () => ({
@@ -13,7 +15,7 @@ vi.mock("node:fs", () => ({
 }));
 
 vi.mock("../../config/env.js", () => ({
-  loadEnv: () => ({ UPLOAD_DIR: "/tmp/uploads-test" }),
+  loadEnv: () => mocks.env,
 }));
 
 import { getBackupStatus } from "../backup-status.service.js";
@@ -49,12 +51,51 @@ describe("getBackupStatus", () => {
   beforeEach(() => {
     mocks.readFile.mockReset();
     mocks.readdir.mockReset();
+    mocks.env = { UPLOAD_DIR: "/tmp/uploads-test" };
+  });
+
+  it("reads BACKUP_DIR / BACKUP_HEARTBEAT_DIR when set (Docker, outside UPLOAD_DIR)", async () => {
+    mocks.env = {
+      UPLOAD_DIR: "/tmp/uploads-test",
+      BACKUP_DIR: "/tmp/backups-test",
+      BACKUP_HEARTBEAT_DIR: "/tmp/backups-status-test",
+    };
+    mockFs(files(), ["oficinaos-20260929-030000.sql.gz"]);
+
+    await getBackupStatus();
+
+    expect(mocks.readdir).toHaveBeenCalledWith(
+      path.resolve("/tmp/backups-test")
+    );
+    expect(mocks.readFile).toHaveBeenCalledWith(
+      path.join(path.resolve("/tmp/backups-status-test"), "last-backup.txt"),
+      "utf8"
+    );
+  });
+
+  it("falls back to UPLOAD_DIR/backups* when unset (Windows layouts)", async () => {
+    mockFs(files());
+
+    await getBackupStatus();
+
+    expect(mocks.readdir).toHaveBeenCalledWith(
+      path.join(path.resolve("/tmp/uploads-test"), "backups")
+    );
+    expect(mocks.readFile).toHaveBeenCalledWith(
+      path.join(
+        path.resolve("/tmp/uploads-test"),
+        "backups-status",
+        "last-backup.txt"
+      ),
+      "utf8"
+    );
   });
 
   it("reports a fresh heartbeat with the dump count", async () => {
     mockFs(files(), [
       "oficinaos-20260929-030000.sql.gz",
       "oficinaos-20260928-030000.sql.gz",
+      "oficinaos-20260929-040000-1.dump.age",
       "unrelated.txt",
     ]);
 
@@ -63,7 +104,7 @@ describe("getBackupStatus", () => {
     expect(status.lastBackupAt).not.toBeNull();
     expect(status.hoursAgo).toBeLessThanOrEqual(3);
     expect(status.stale).toBe(false);
-    expect(status.dumpCount).toBe(2);
+    expect(status.dumpCount).toBe(3);
   });
 
   it("degrades to missing state without a heartbeat file", async () => {
@@ -119,6 +160,35 @@ describe("getBackupStatus", () => {
     const status = await getBackupStatus();
 
     expect(status.remote.remoteCopyStale).toBe(true);
+    expect(status.remote.restoreCheckStale).toBe(true);
+  });
+
+  it("uses the monthly window after a successful encrypted upload", async () => {
+    mockFs(
+      files({
+        "last-remote-copy.txt": isoHoursAgo(3),
+        "last-encrypted-copy.txt": isoHoursAgo(3),
+        "last-restore-check.txt": isoHoursAgo(24 * 10),
+      }),
+      ["oficinaos-20260929-030000.dump.age"]
+    );
+
+    const status = await getBackupStatus();
+
+    expect(status.remote.restoreCheckStale).toBe(false);
+  });
+
+  it("keeps the weekly window when an encrypted dump never left the server", async () => {
+    mockFs(
+      files({
+        "last-remote-copy.txt": isoHoursAgo(3),
+        "last-restore-check.txt": isoHoursAgo(24 * 10),
+      }),
+      ["oficinaos-20260929-030000.dump.age"]
+    );
+
+    const status = await getBackupStatus();
+
     expect(status.remote.restoreCheckStale).toBe(true);
   });
 

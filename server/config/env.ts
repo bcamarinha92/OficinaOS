@@ -29,10 +29,43 @@ const boolish = z
   .optional()
   .transform((v) => v === "true");
 
+function isAllowedTradeApiUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw);
+    if (url.protocol === "https:") {
+      return true;
+    }
+    return (
+      url.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+// TRUST_PROXY aceita true/false (compatibilidade) ou uma lista de proxies
+// em IPs/CIDRs separados por vírgulas — o formato que o Fastify passa ao
+// proxy-addr. Em produção atrás de proxy o valor correto é a lista, não true.
+const trustProxySetting = z
+  .string()
+  .optional()
+  .transform((v) => {
+    const raw = (v ?? "").trim();
+    const normalized = raw.toLowerCase();
+    if (!raw || normalized === "false") {
+      return false;
+    }
+    if (normalized === "true") {
+      return true;
+    }
+    return raw;
+  });
+
 // Secrets that must never reach the public demo — real credentials on a
 // shared, hourly-reset instance would leak the moment anyone hit Settings.
 const DEMO_FORBIDDEN_ENV =
-  /^(OPENAI_|EMAIL_|WHATSAPP_|SMTP_|META_|EVOLUTION_|OFICINAOS_CLOUD_|CLOUD_|GITHUB_|INVOICEXPRESS_|IX_|TRADE_|MARKET_|S3_|R2_|AWS_|BACKUP_|SEED_ADMIN_|SETUP_TOKEN)/;
+  /^(OPENAI_|EMAIL_|WHATSAPP_|SMTP_|META_|EVOLUTION_|OFICINAOS_CLOUD_|CLOUD_|GITHUB_|INVOICEXPRESS_|IX_|TRADE_|MARKET_|S3_|R2_|AWS_|BACKUP_|SEED_ADMIN_|SETUP_TOKEN|ANALYST_)/;
 // Catch-all for credentials we didn't enumerate by prefix: anything that
 // LOOKS like a secret is forbidden in demo — except the few the app
 // genuinely needs to boot (session/crypto keys stay local, never leave
@@ -45,7 +78,7 @@ const DEMO_ALLOWED_SECRETS = new Set([
   "AI_ENCRYPTION_KEY",
 ]);
 
-function isDemoForbiddenEnv(key: string): boolean {
+export function isDemoForbiddenEnv(key: string): boolean {
   if (DEMO_ALLOWED_SECRETS.has(key)) {
     return false;
   }
@@ -73,14 +106,41 @@ const schema = z
       "development"
     ),
     PORT: portNumber,
+    // HTTPS LAN corre ao lado do HTTP — nunca o substitui. A porta pode ser
+    // mudada quando 4443 já está ocupada por outro serviço da loja.
+    HTTPS_PORT: z.preprocess(
+      (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+      z.coerce.number().int().positive().default(4443)
+    ),
+    // Porta que os clientes usam no anfitrião Docker quando difere da porta
+    // interna do listener. 0 significa "sem porta pública fixa" (HTTP-only no
+    // acesso LAN); unset mantém host/container na mesma porta.
+    LAN_HTTPS_PUBLIC_PORT: z.preprocess(
+      (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
+      z.coerce.number().int().min(0).max(65_535).optional()
+    ),
+    // Override operacional para Docker sem host networking: a app dentro do
+    // contentor não consegue descobrir o IPv4 LAN do anfitrião. Quando unset
+    // tenta-se APP_URL e depois os adaptadores locais.
+    LAN_HTTPS_ADVERTISE_IP: z.string().optional(),
+    // Diretório privado da chave/certificados. Normalmente derivado fora de
+    // UPLOAD_DIR; explícito em Docker/instalações empacotadas para sobreviver
+    // a atualizações que substituem a pasta da aplicação.
+    LAN_HTTPS_DIR: z.string().optional(),
     HOST: z.string().default("0.0.0.0"),
     LOG_LEVEL: z
       .enum(["fatal", "error", "warn", "info", "debug", "trace"])
       .default("info"),
-    TRUST_PROXY: boolish,
+    TRUST_PROXY: trustProxySetting,
 
     // ── Database ──────────────────────────────────────────────
     DATABASE_URL: z.string().url(),
+    // Optional: dedicated least-privilege connection for the AI SQL tool
+    // (DBA case). Must authenticate as analyst_ro_<db>_<hash> — see
+    // server/ai/analyst-provision.ts. Unset → derived automatically from
+    // DATABASE_URL + the provisioned password file when possible, else
+    // the tool stays disabled (fail-closed) and the assistant keeps working.
+    ANALYST_DATABASE_URL: z.string().url().optional(),
 
     // ── Secrets ───────────────────────────────────────────────
     BETTER_AUTH_SECRET: secretString(),
@@ -90,10 +150,18 @@ const schema = z
     // ── URLs (one required in prod, the rest optional) ───────
     APP_URL: z.string().url().optional(),
     API_URL: z.string().url().optional(),
+    // OficinaOS Trade API origin. Configurable for local/integration tests;
+    // production installs normally keep the default.
+    TRADE_API_URL: z.string().url().default("https://trade.oficinaos.app"),
     EXTRA_TRUSTED_ORIGINS: csvList,
 
     // ── Filesystem ────────────────────────────────────────────
     UPLOAD_DIR: z.string().default("./uploads"),
+    // Backup dumps + heartbeats read by Settings → Backups. Docker mounts
+    // them outside UPLOAD_DIR; unset falls back to UPLOAD_DIR/backups and
+    // UPLOAD_DIR/backups-status (Windows layouts, never served statically).
+    BACKUP_DIR: z.string().optional(),
+    BACKUP_HEARTBEAT_DIR: z.string().optional(),
 
     // ── LAN discovery (optional) ──────────────────────────────
     // Advertises <MDNS_HOSTNAME>.local via mDNS so devices keep connecting
@@ -103,6 +171,11 @@ const schema = z
       .string()
       .regex(/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/i, "must be a DNS label")
       .optional(),
+    // Set "true" when the container runs with host networking
+    // (--network host / network_mode: host): LAN discovery keeps the
+    // host's real adapters. The /etc/hosts heuristic can't always tell
+    // host mode from an isolated bridge.
+    HOST_NETWORK: boolish,
 
     // ── Email (optional) ──────────────────────────────────────
     SMTP_HOST: z.string().optional(),
@@ -147,6 +220,15 @@ const schema = z
     TZ: z.string().optional(),
   })
   .superRefine((val, ctx) => {
+    if (!isAllowedTradeApiUrl(val.TRADE_API_URL)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["TRADE_API_URL"],
+        message:
+          "must use https, except http on loopback for a local simulated Trade",
+      });
+    }
+
     // The demo must never hold real credentials: it is public, seeded with
     // fictional data and reset hourly. Real secrets defined alongside
     // DEMO_MODE mean a misconfigured deploy — refuse to start.
@@ -253,6 +335,11 @@ export function resolveUrls(env: Env = loadEnv()) {
     )
   );
   return { appUrl, apiUrl, trustedOrigins, pageOrigins };
+}
+
+export function resolveLanHttpsPublicPort(env: Env = loadEnv()): number | null {
+  const port = env.LAN_HTTPS_PUBLIC_PORT ?? env.HTTPS_PORT;
+  return port === 0 ? null : port;
 }
 
 export function resetEnvForTests(): void {

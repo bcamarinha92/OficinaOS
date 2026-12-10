@@ -11,12 +11,15 @@ import {
 function mockPrisma() {
   const mock = {
     user: {
+      create: vi.fn(),
       findFirst: vi.fn(),
       findUnique: vi.fn(),
       update: vi.fn(),
       findMany: vi.fn(),
     },
+    account: { create: vi.fn() },
     auditLog: { create: vi.fn(), findMany: vi.fn() },
+    session: { deleteMany: vi.fn() },
     $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(mock)),
   };
   return mock as unknown as any;
@@ -51,35 +54,50 @@ describe("list user projection", () => {
 
 describe("createUser role guard", () => {
   let prisma: ReturnType<typeof mockPrisma>;
-  const authApi = { createUser: vi.fn() };
 
   beforeEach(() => {
     prisma = mockPrisma();
-    authApi.createUser.mockReset();
   });
 
   it("rejects OWNER creation by a non-owner caller", async () => {
     await expect(
-      createUser(prisma, authApi, {}, createData, "u-caller", "FRONT_DESK")
+      createUser(prisma, createData, "u-caller", "FRONT_DESK")
     ).rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect(authApi.createUser).not.toHaveBeenCalled();
+    expect(prisma.user.create).not.toHaveBeenCalled();
   });
 
-  it("allows OWNER creation by an owner caller", async () => {
+  it("creates the login and staff data atomically", async () => {
     prisma.user.findFirst.mockResolvedValue(null);
-    authApi.createUser.mockResolvedValue({ user: { id: "u-new" } });
-    prisma.user.findUnique.mockResolvedValue({ id: "u-new", role: "OWNER" });
+    prisma.user.create.mockResolvedValue({ id: "u-new", role: "OWNER" });
+    prisma.account.create.mockResolvedValue({});
     prisma.auditLog.create.mockResolvedValue({});
 
     const user = await createUser(
       prisma,
-      authApi,
-      {},
-      createData,
+      { ...createData, laborCostPerHour: 12.5 },
       "u-caller",
       "OWNER"
     );
+
     expect(user).toMatchObject({ id: "u-new" });
+    expect(prisma.user.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          laborCostPerHour: 12.5,
+          mustChangePassword: true,
+          username: "newowner",
+        }),
+      })
+    );
+    expect(prisma.account.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          accountId: "u-new",
+          providerId: "credential",
+          userId: "u-new",
+        }),
+      })
+    );
   });
 });
 
@@ -108,6 +126,27 @@ describe("toggleStatus target-role guard", () => {
 
     const result = await toggleStatus(prisma, "u-tech", false, "FRONT_DESK");
     expect(result).toMatchObject({ isActive: false });
+  });
+
+  it("deleting live sessions is part of deactivation, not activation", async () => {
+    prisma.user.findUnique.mockResolvedValue({
+      id: "u-tech",
+      role: "TECHNICIAN",
+    });
+    prisma.user.update.mockResolvedValue({ id: "u-tech", isActive: false });
+    prisma.session.deleteMany.mockResolvedValue({ count: 2 });
+
+    await toggleStatus(prisma, "u-tech", false, "OWNER");
+    // HTTP gate + WS sweep key off live session rows — revoke them inside
+    // the same transaction as the flag flip.
+    expect(prisma.session.deleteMany).toHaveBeenCalledWith({
+      where: { userId: "u-tech" },
+    });
+
+    prisma.session.deleteMany.mockClear();
+    prisma.user.update.mockResolvedValue({ id: "u-tech", isActive: true });
+    await toggleStatus(prisma, "u-tech", true, "OWNER");
+    expect(prisma.session.deleteMany).not.toHaveBeenCalled();
   });
 });
 

@@ -1,4 +1,5 @@
 import { isAppError } from "@shared/errors/app-error.js";
+import { buildIntakeDocument } from "@shared/intake-document.js";
 import Fastify from "fastify";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { intakeRequestsRoutes } from "../routes/intake-requests.js";
@@ -54,7 +55,9 @@ vi.mock("../services/signature-session.service.js", () => ({
   getSignatureSession: mocks.getSignatureSession,
 }));
 
-function buildApp() {
+function buildApp(
+  shopSettings: Record<string, unknown> = { shopMode: "repair_shop" }
+) {
   const app = Fastify();
 
   app.setErrorHandler((error, _request, reply) => {
@@ -70,7 +73,23 @@ function buildApp() {
     });
   });
 
-  (app.decorate as (name: string, value: unknown) => void)("prisma", {});
+  (app.decorate as (name: string, value: unknown) => void)("prisma", {
+    shopSettings: {
+      findUnique: vi.fn().mockResolvedValue(shopSettings),
+    },
+    codeLockout: {
+      findUnique: vi.fn().mockResolvedValue(null),
+      deleteMany: vi.fn().mockResolvedValue({ count: 0 }),
+      upsert: vi.fn().mockResolvedValue({
+        code: "ABC123",
+        failures: 1,
+        firstFailedAt: new Date(),
+        lockedUntil: null,
+      }),
+      update: vi.fn().mockResolvedValue(null),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
+    },
+  });
   (app.decorate as (name: string, value: unknown) => void)("auth", {
     api: { userHasPermission: vi.fn().mockResolvedValue({ success: true }) },
   });
@@ -333,6 +352,54 @@ describe("public pre-check endpoint", () => {
 describe("public signature endpoints", () => {
   const TOKEN = "a".repeat(64);
 
+  describe("modo só ponto — superfícies públicas de reparação fecham", () => {
+    it("POST /api/public/quote-respond devolve 404 e não consulta orçamentos", async () => {
+      const app = buildApp({ shopMode: "ponto_only" });
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/public/quote-respond",
+        payload: {
+          code: "ABC123",
+          phone4: "1234",
+          quoteId: "q-1",
+          decision: "approve",
+        },
+      });
+
+      expect(res.statusCode).toBe(404);
+      expect(res.json().code).toBe("NOT_FOUND");
+      expect(mocks.respondToQuote).not.toHaveBeenCalled();
+    });
+
+    it("GET /api/public/sign/:token devolve 404 e não lê a sessão", async () => {
+      const app = buildApp({ shopMode: "ponto_only" });
+
+      const res = await app.inject({
+        method: "GET",
+        url: "/api/public/sign/tok-1",
+      });
+
+      expect(res.statusCode).toBe(404);
+      expect(res.json().code).toBe("NOT_FOUND");
+      expect(mocks.getPublicSignatureSession).not.toHaveBeenCalled();
+    });
+
+    it("POST /api/public/sign/:token devolve 404 e não submete assinatura", async () => {
+      const app = buildApp({ shopMode: "ponto_only" });
+
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/public/sign/tok-1",
+        payload: { signatureDataUrl: "data:image/png;base64,xx" },
+      });
+
+      expect(res.statusCode).toBe(404);
+      expect(res.json().code).toBe("NOT_FOUND");
+      expect(mocks.submitSignatureSession).not.toHaveBeenCalled();
+    });
+  });
+
   it("GET /api/public/sign/:token does not 401 for anonymous customers", async () => {
     mocks.getPublicSignatureSession.mockResolvedValue({ signed: false });
     const app = buildApp();
@@ -364,6 +431,50 @@ describe("public signature endpoints", () => {
       TOKEN,
       "data:image/png;base64,AAAA",
       expect.objectContaining({ ip: expect.any(String) })
+    );
+  });
+
+  it("POST /api/sign-sessions ignores forged terms and freezes the shop text", async () => {
+    const updatedAt = new Date("2026-11-20T10:00:00Z");
+    const app = buildApp({
+      intakeTerms: "Termos legais resolvidos no servidor",
+      intakeTermsUpdatedAt: updatedAt,
+      intakeTermsVersion: 8,
+      shopMode: "repair_shop",
+    });
+    app.addHook("preHandler", (req, _reply, done) => {
+      req.user = { id: "staff-1", role: "OWNER" } as never;
+      done();
+    });
+    mocks.createSignatureSession.mockResolvedValue({
+      expiresAt: new Date(),
+      token: TOKEN,
+    });
+    const forged = buildIntakeDocument(
+      {
+        customerName: "Maria Silva",
+        customerPhone: "912345678",
+        deviceBrand: "Apple",
+        deviceModel: "iPhone 14",
+        reportedProblem: "Ecrã partido",
+      },
+      "TERMOS FALSIFICADOS",
+      "pt"
+    );
+
+    const res = await app.inject({
+      method: "POST",
+      url: "/api/sign-sessions",
+      payload: { document: forged },
+    });
+
+    expect(res.statusCode).toBe(200);
+    expect(mocks.createSignatureSession).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        termsText: "Termos legais resolvidos no servidor",
+      }),
+      { updatedAt, version: 8 }
     );
   });
 

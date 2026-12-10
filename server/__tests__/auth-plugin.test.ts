@@ -46,6 +46,7 @@ vi.mock("better-auth/crypto", () => ({
 }));
 
 const { default: authPlugin } = await import("../plugins/auth.js");
+const { sessionTokenFromCookies } = await import("../plugins/auth.js");
 const { originAllowed } = await import("../plugins/websocket.js");
 const { changePassword } = await import("../services/auth.service.js");
 
@@ -57,11 +58,12 @@ const baseSession = {
   role: "OWNER",
   isActive: true,
   mustChangePassword: false,
+  twoFactorEnabled: true,
   sessionId: "sess-1",
 };
 
-function buildApp() {
-  const app = Fastify({ logger: false });
+function buildApp(trustProxy: boolean | string = false) {
+  const app = Fastify({ logger: false, trustProxy });
   app.setErrorHandler((error, _request, reply) => {
     if (isAppError(error)) {
       reply
@@ -202,6 +204,62 @@ describe("sign-in lockout", () => {
   });
 });
 
+describe("Better Auth client IP forwarding", () => {
+  function okAuthResponse() {
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
+
+  function forwardedFor() {
+    const req = mocks.authHandler.mock.calls[0][0] as Request;
+    return req.headers.get("x-forwarded-for");
+  }
+
+  it("ignores a spoofed X-Forwarded-For without TRUST_PROXY", async () => {
+    mocks.authHandler.mockResolvedValue(okAuthResponse());
+    const app = await buildApp(false);
+
+    await app.inject({
+      headers: { "x-forwarded-for": "198.51.100.7" },
+      method: "GET",
+      remoteAddress: "203.0.113.9",
+      url: "/api/auth/get-session",
+    });
+
+    expect(forwardedFor()).toBe("203.0.113.9");
+  });
+
+  it("uses the client address only when the immediate peer is a configured proxy", async () => {
+    mocks.authHandler.mockResolvedValue(okAuthResponse());
+    const app = await buildApp("10.0.0.1");
+
+    await app.inject({
+      headers: { "x-forwarded-for": "198.51.100.7, 10.0.0.1" },
+      method: "GET",
+      remoteAddress: "10.0.0.1",
+      url: "/api/auth/get-session",
+    });
+
+    expect(forwardedFor()).toBe("198.51.100.7");
+  });
+
+  it("does not trust X-Forwarded-For from an unconfigured upstream", async () => {
+    mocks.authHandler.mockResolvedValue(okAuthResponse());
+    const app = await buildApp("10.0.0.1");
+
+    await app.inject({
+      headers: { "x-forwarded-for": "198.51.100.7" },
+      method: "GET",
+      remoteAddress: "203.0.113.9",
+      url: "/api/auth/get-session",
+    });
+
+    expect(forwardedFor()).toBe("203.0.113.9");
+  });
+});
+
 describe("changePassword session revocation", () => {
   function fakeTx() {
     return {
@@ -248,5 +306,29 @@ describe("WS origin guard", () => {
   it("rejects origins outside the trusted set even with matching suffixes", () => {
     expect(originAllowed("https://oficinaos.app.evil.com")).toBe(false);
     expect(originAllowed("null")).toBe(false);
+  });
+});
+
+describe("sessionTokenFromCookies", () => {
+  const build = (cookie: string) =>
+    new Response(null, {
+      headers: { "set-cookie": cookie },
+    });
+
+  it("reads the plain cookie emitted on HTTP", () => {
+    const res = build("better-auth.session_token=abc123.sig; Path=/; HttpOnly");
+    expect(sessionTokenFromCookies(res)).toBe("abc123");
+  });
+
+  it("reads the __Secure- prefixed cookie emitted on HTTPS", () => {
+    const res = build(
+      "__Secure-better-auth.session_token=abc123.sig; Path=/; HttpOnly; Secure"
+    );
+    expect(sessionTokenFromCookies(res)).toBe("abc123");
+  });
+
+  it("ignores unrelated cookies", () => {
+    const res = build("other=abc123.sig; Path=/");
+    expect(sessionTokenFromCookies(res)).toBeUndefined();
   });
 });

@@ -74,12 +74,32 @@ beforeEach(() => {
 });
 
 describe("createSignatureSession", () => {
+  it("stores the server-resolved terms provenance with the frozen session", async () => {
+    const prisma = mockPrisma();
+    const updatedAt = new Date("2026-11-20T10:00:00Z");
+    await createSignatureSession(prisma, DOC, { updatedAt, version: 7 });
+
+    expect(prisma.signatureSession.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          intakeTermsUpdatedAt: updatedAt,
+          intakeTermsVersion: 7,
+        }),
+      })
+    );
+  });
+
   it("creates a session with a 64-hex token and a future expiry", async () => {
     const prisma = mockPrisma();
     const result = await createSignatureSession(prisma, DOC);
 
     expect(result.token).toMatch(TOKEN_HEX_RE);
-    expect(result.expiresAt.getTime()).toBeGreaterThan(Date.now());
+    // LAN default is 15 minutes — the remote 30-minute TTL is applied by
+    // the route only after the cloud accepts the relay, never to LAN-only
+    // links (unpaired or publish-failed shops keep the short window).
+    const span = result.expiresAt.getTime() - Date.now();
+    expect(span).toBeGreaterThan(14 * 60 * 1000);
+    expect(span).toBeLessThanOrEqual(15 * 60 * 1000);
     expect(prisma.signatureSession.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ snapshot: DOC }),
@@ -359,6 +379,30 @@ describe("document hashing", () => {
     expect(documentMatches(DOC, SOURCE)).toBe(true);
     expect(documentMatches(DOC, { ...SOURCE, isUrgent: true })).toBe(false);
     expect(documentMatches(null, SOURCE)).toBe(false);
+  });
+  it("documentMatches tolerates the frozen currency — never false drift", () => {
+    const withCurrency = buildIntakeDocument(
+      SOURCE,
+      "Termos de entrada",
+      "pt",
+      "EUR"
+    );
+    expect(documentMatches(withCurrency, SOURCE)).toBe(true);
+    // Documentos antigos sem moeda continuam byte a byte iguais.
+    const without = buildIntakeDocument(SOURCE, "Termos de entrada", "pt");
+    expect(documentMatches(without, SOURCE)).toBe(true);
+  });
+
+  it("currency in the snapshot changes the canonical form — the seal covers it", () => {
+    const eur = buildIntakeDocument(SOURCE, "Termos de entrada", "pt", "EUR");
+    const gbp = buildIntakeDocument(SOURCE, "Termos de entrada", "pt", "GBP");
+    const none = buildIntakeDocument(SOURCE, "Termos de entrada", "pt");
+    expect(intakeDocumentHash(eur, VALID_PNG)).not.toBe(
+      intakeDocumentHash(gbp, VALID_PNG)
+    );
+    expect(intakeDocumentHash(eur, VALID_PNG)).not.toBe(
+      intakeDocumentHash(none, VALID_PNG)
+    );
   });
 });
 

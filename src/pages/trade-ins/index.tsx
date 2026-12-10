@@ -1,18 +1,25 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { RecordWorkflow } from "@/components/modules/tasks/record-workflow";
+import { TradeListingAction } from "@/components/modules/trade/trade-listing-action";
+import TradeInDocumentsModal from "@/components/modules/trade-ins/trade-in-documents-modal";
 import TradeInModal from "@/components/modules/trade-ins/trade-in-modal";
+import TradeInResalePriceModal from "@/components/modules/trade-ins/trade-in-resale-price-modal";
 import ConfirmDiscardDialog from "@/components/ui/confirm-discard-dialog";
 import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
 import { useCan } from "@/hooks/use-can";
+import { useFormatCurrency } from "@/hooks/use-format-currency";
 import {
+  fetchTradeInMargins,
   fetchTradeIns,
   type TradeIn,
   type TradeInListResponse,
+  type TradeInMarginReport,
   type TradeInStatus,
   transitionTradeIn,
 } from "@/lib/api-trade-ins";
-import { formatCurrency } from "@/lib/format";
 
 const PAGE_SIZE = 20;
 const STATUSES: TradeInStatus[] = ["OFFERED", "PURCHASED", "SOLD", "CANCELLED"];
@@ -33,15 +40,28 @@ const SKELETON_COLS = ["c1", "c2", "c3", "c4", "c5", "c6", "c7"];
 
 export default function TradeInsPage() {
   const { t } = useTranslation();
+  const fmt = useFormatCurrency();
   const canCreate = useCan({ tradeins: ["create"] });
   const canEdit = useCan({ tradeins: ["edit"] });
   const canCancel = useCan({ tradeins: ["cancel"] });
+  const canViewCost = useCan({ parts: ["viewCost"] });
+  const canViewPersonal = useCan({ tradeins: ["viewPersonal"] });
   const [status, setStatus] = useState<TradeInStatus | "">("");
   const [page, setPage] = useState(1);
   const [data, setData] = useState<TradeInListResponse | null>(null);
   const [isLoading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [showModal, setShowModal] = useState(false);
+  const [documentsFor, setDocumentsFor] = useState<TradeIn | null>(null);
+  const [resalePriceFor, setResalePriceFor] = useState<{
+    editorSession: number;
+    tradeIn: TradeIn;
+  } | null>(null);
+  const resaleEditorSeq = useRef(0);
+  const listRequestSeq = useRef(0);
+  const [margins, setMargins] = useState<TradeInMarginReport | null>(null);
+  const [marginFrom, setMarginFrom] = useState("");
+  const [marginTo, setMarginTo] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [pending, setPending] = useState<{
     item: TradeIn;
@@ -49,20 +69,46 @@ export default function TradeInsPage() {
   } | null>(null);
 
   const load = useCallback(async () => {
+    const requestSeq = ++listRequestSeq.current;
     setLoading(true);
     try {
-      setData(await fetchTradeIns({ limit: PAGE_SIZE, page, status }));
-      setError(null);
+      const result = await fetchTradeIns({ limit: PAGE_SIZE, page, status });
+      if (requestSeq === listRequestSeq.current) {
+        setData(result);
+        setError(null);
+      }
     } catch {
-      setError(t("tradeins.load_failed"));
+      if (requestSeq === listRequestSeq.current) {
+        setError(t("tradeins.load_failed"));
+      }
     } finally {
-      setLoading(false);
+      if (requestSeq === listRequestSeq.current) {
+        setLoading(false);
+      }
     }
   }, [page, status, t]);
+
+  const loadRef = useRef(load);
+  useEffect(() => {
+    loadRef.current = load;
+  }, [load]);
 
   useEffect(() => {
     load();
   }, [load]);
+
+  useEffect(() => {
+    if (!canViewCost) {
+      setMargins(null);
+      return;
+    }
+    fetchTradeInMargins({
+      from: marginFrom || undefined,
+      to: marginTo || undefined,
+    })
+      .then(setMargins)
+      .catch(() => setMargins(null));
+  }, [canViewCost, marginFrom, marginTo]);
 
   const doTransition = async () => {
     if (!pending) {
@@ -74,7 +120,7 @@ export default function TradeInsPage() {
     setError(null);
     try {
       await transitionTradeIn(item.id, target);
-      await load();
+      await loadRef.current();
     } catch {
       setError(t("tradeins.transition_failed"));
     } finally {
@@ -180,8 +226,13 @@ export default function TradeInsPage() {
                 <th className="px-5 py-3">{t("tradeins.col_customer")}</th>
                 <th className="px-5 py-3">{t("tradeins.col_device")}</th>
                 <th className="px-5 py-3">{t("tradeins.col_condition")}</th>
+                {canViewCost && (
+                  <th className="px-5 py-3 text-right">
+                    {t("tradeins.col_price")}
+                  </th>
+                )}
                 <th className="px-5 py-3 text-right">
-                  {t("tradeins.col_price")}
+                  {t("tradeins.col_resale_price")}
                 </th>
                 <th className="px-5 py-3">{t("tradeins.col_status")}</th>
                 <th className="px-5 py-3 text-right">{t("actions")}</th>
@@ -232,8 +283,15 @@ export default function TradeInsPage() {
                     <td className="px-5 py-4 text-on-surface-variant">
                       {t(`tradeins.condition_${item.condition.toLowerCase()}`)}
                     </td>
+                    {canViewCost && (
+                      <td className="px-5 py-4 text-right font-bold text-on-surface">
+                        {fmt(Number(item.purchasePrice))}
+                      </td>
+                    )}
                     <td className="px-5 py-4 text-right font-bold text-on-surface">
-                      {formatCurrency(Number(item.purchasePrice))}
+                      {item.resalePrice === null
+                        ? "—"
+                        : fmt(Number(item.resalePrice))}
                     </td>
                     <td className="px-5 py-4">
                       <span
@@ -243,7 +301,29 @@ export default function TradeInsPage() {
                       </span>
                     </td>
                     <td className="px-5 py-4">
-                      <div className="flex justify-end gap-1">
+                      <div className="flex flex-wrap justify-end gap-1">
+                        <TradeListingAction
+                          canCreate={item.status === "PURCHASED"}
+                          source="tradein"
+                          sourceId={item.id}
+                        />
+                        {(item.status === "OFFERED" ||
+                          item.status === "PURCHASED") &&
+                          canEdit && (
+                            <button
+                              className="rounded-lg p-2 text-on-surface-variant transition-colors hover:bg-surface-container"
+                              onClick={() =>
+                                setResalePriceFor({
+                                  editorSession: ++resaleEditorSeq.current,
+                                  tradeIn: item,
+                                })
+                              }
+                              title={t("tradeins.edit_resale_price")}
+                              type="button"
+                            >
+                              <Icon name="edit" size="sm" />
+                            </button>
+                          )}
                         {item.status === "OFFERED" && canEdit && (
                           <button
                             className="rounded-lg p-2 text-primary transition-colors hover:bg-surface-container disabled:opacity-50"
@@ -255,17 +335,6 @@ export default function TradeInsPage() {
                             type="button"
                           >
                             <Icon name="shopping_cart_checkout" size="sm" />
-                          </button>
-                        )}
-                        {item.status === "PURCHASED" && canEdit && (
-                          <button
-                            className="rounded-lg p-2 text-primary transition-colors hover:bg-surface-container disabled:opacity-50"
-                            disabled={busyId === item.id}
-                            onClick={() => setPending({ item, target: "SOLD" })}
-                            title={t("tradeins.action_sell")}
-                            type="button"
-                          >
-                            <Icon name="sell" size="sm" />
                           </button>
                         )}
                         {(item.status === "OFFERED" ||
@@ -285,17 +354,49 @@ export default function TradeInsPage() {
                           )}
                         <button
                           className="rounded-lg p-2 text-on-surface-variant transition-colors hover:bg-surface-container"
-                          onClick={() =>
-                            window.open(
-                              `/api/trade-ins/${item.id}/receipt`,
-                              "_blank"
-                            )
-                          }
-                          title={t("tradeins.action_receipt")}
+                          onClick={() => setDocumentsFor(item)}
+                          title={t("tradeins.documents")}
                           type="button"
                         >
-                          <Icon name="receipt_long" size="sm" />
+                          <Icon name="attach_file" size="sm" />
                         </button>
+                        {canViewPersonal && (
+                          <>
+                            <button
+                              className="rounded-lg p-2 text-on-surface-variant transition-colors hover:bg-surface-container"
+                              onClick={() => {
+                                const w = window.open(
+                                  `/api/trade-ins/${item.id}/declaration.pdf`,
+                                  "_blank"
+                                );
+                                if (!w) {
+                                  toast.error(t("errors.generic"));
+                                }
+                              }}
+                              title={t("tradeins.action_declaration")}
+                              type="button"
+                            >
+                              <Icon name="picture_as_pdf" size="sm" />
+                            </button>
+                            <button
+                              className="rounded-lg p-2 text-on-surface-variant transition-colors hover:bg-surface-container"
+                              onClick={() => {
+                                const w = window.open(
+                                  `/api/trade-ins/${item.id}/receipt`,
+                                  "_blank"
+                                );
+                                // Popup blocked → no silent dead click.
+                                if (!w) {
+                                  toast.error(t("errors.generic"));
+                                }
+                              }}
+                              title={t("tradeins.action_receipt")}
+                              type="button"
+                            >
+                              <Icon name="receipt_long" size="sm" />
+                            </button>
+                          </>
+                        )}
                       </div>
                     </td>
                   </tr>
@@ -349,6 +450,84 @@ export default function TradeInsPage() {
             title={t("tradeins.confirm_title")}
           />
         </div>
+      )}
+
+      {canViewCost && margins && (
+        <section className="mt-6 rounded-2xl bg-surface-container-low p-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h3 className="font-bold font-headline text-on-surface text-sm">
+              {t("tradeins.margin_report")}
+            </h3>
+            <div className="flex gap-2">
+              <Input
+                aria-label={t("returns_filter_from")}
+                className="rounded-lg bg-surface-container-lowest px-2 py-1 text-on-surface text-xs"
+                onChange={(e) => setMarginFrom(e.target.value)}
+                type="date"
+                value={marginFrom}
+              />
+              <Input
+                aria-label={t("returns_filter_to")}
+                className="rounded-lg bg-surface-container-lowest px-2 py-1 text-on-surface text-xs"
+                onChange={(e) => setMarginTo(e.target.value)}
+                type="date"
+                value={marginTo}
+              />
+            </div>
+          </div>
+          <p className="mt-1 text-on-surface-variant text-sm">
+            {t("tradeins.margin_report_total")}:{" "}
+            {fmt(margins.totals.marginCents / 100)} · IVA{" "}
+            {fmt(margins.totals.vatOnMarginCents / 100)}
+          </p>
+          <ul className="mt-3 space-y-1 text-sm">
+            {margins.items.slice(0, 8).map((item) => (
+              <li
+                className="flex justify-between gap-3"
+                key={`${item.tradeInCode}-${item.date}`}
+              >
+                <span className="truncate text-on-surface">
+                  {item.tradeInCode} · {item.device}
+                </span>
+                <span className="whitespace-nowrap text-on-surface-variant">
+                  {fmt(item.marginCents / 100)} /{" "}
+                  {fmt(item.vatOnMarginCents / 100)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      {documentsFor && (
+        <TradeInDocumentsModal
+          onClose={() => setDocumentsFor(null)}
+          tradeIn={documentsFor}
+        />
+      )}
+
+      {resalePriceFor && (
+        <TradeInResalePriceModal
+          editorSession={resalePriceFor.editorSession}
+          onClose={(tradeInId, editorSession) =>
+            setResalePriceFor((current) =>
+              current?.tradeIn.id === tradeInId &&
+              current.editorSession === editorSession
+                ? null
+                : current
+            )
+          }
+          onSaved={(tradeInId, editorSession) => {
+            setResalePriceFor((current) =>
+              current?.tradeIn.id === tradeInId &&
+              current.editorSession === editorSession
+                ? null
+                : current
+            );
+            loadRef.current();
+          }}
+          tradeIn={resalePriceFor.tradeIn}
+        />
       )}
 
       {showModal && (

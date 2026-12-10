@@ -1,4 +1,4 @@
-import { Prisma, type PrismaClient } from "@generated/client";
+import type { Prisma, PrismaClient } from "@generated/client";
 import { Role, type RoleType } from "@shared/constants/roles";
 import { AppError } from "@shared/errors/app-error.js";
 import type {
@@ -21,6 +21,7 @@ import {
   USER_SELECT,
   USER_SELECT_MINIMAL,
   USER_SELECT_NO_IMAGE,
+  USER_SELECT_NO_PONTO,
   updateCredentialPassword as updateCredentialPasswordRepo,
   updateMustChangePassword as updateMustChangePasswordRepo,
   count as userCount,
@@ -30,6 +31,7 @@ import {
   updateUserProfile as userUpdateProfile,
   updateStatus as userUpdateStatus,
 } from "../repositories/user.repository.js";
+import { isUniqueViolation } from "../utils/prisma-errors.js";
 import { resolveTechnicianNames } from "./technician-names.js";
 
 async function checkUniqueFields(
@@ -39,7 +41,7 @@ async function checkUniqueFields(
 ): Promise<string | null> {
   for (const { field, value } of checks) {
     const where: Record<string, unknown> = {
-      [field]: value,
+      [field]: value.toLowerCase(),
       NOT: { id: excludeId },
     };
     const existing = await userFindFirst(prisma, where);
@@ -51,18 +53,17 @@ async function checkUniqueFields(
   return null;
 }
 
-function isUniqueViolation(err: unknown): string | null {
-  if (
-    !(err instanceof Prisma.PrismaClientKnownRequestError) ||
-    err.code !== "P2002"
-  ) {
+function uniqueUserFieldMessage(err: unknown): string | null {
+  if (!isUniqueViolation(err)) {
     return null;
   }
-  const target = (err.meta as { target: string[] })?.target?.[0];
-  const label = target
-    ? target.charAt(0).toUpperCase() + target.slice(1)
-    : "Field";
-  return `${label} already in use`;
+  for (const target of ["email", "username", "phoneE164"]) {
+    if (isUniqueViolation(err, target)) {
+      const label = target.charAt(0).toUpperCase() + target.slice(1);
+      return `${label} already in use`;
+    }
+  }
+  return "Field already in use";
 }
 
 function buildUpdateData(
@@ -112,25 +113,85 @@ export async function list(
   return { users, nextCursor, totalCount };
 }
 
-export async function getById(prisma: DbClient, id: string) {
-  const user = await userFindUniqueById(prisma, id, USER_SELECT);
+export async function getById(prisma: DbClient, id: string, nonOwner = false) {
+  // nonOwner=true: sem campos do livro de ponto — user:get é permissão de
+  // TECHNICIAN/FRONT_DESK e telefone/horário/flags de ponto são dados
+  // laborais do OWNER.
+  const user = await userFindUniqueById(
+    prisma,
+    id,
+    nonOwner ? USER_SELECT_NO_PONTO : USER_SELECT
+  );
   if (!user) {
     throw new AppError("USER_NOT_FOUND");
   }
   return user;
 }
 
+// Campos do livro de ponto (Pro "ponto") — partilhados por create/update.
+// ""/null limpam os campos nullable; os booleanos são flags diretas.
+export interface PontoUserFields {
+  externalWork?: boolean;
+  laborCostPerHour?: number | null;
+  phoneE164?: string | null;
+  pontoEnabled?: boolean;
+  pontoScheduleEnd?: string | null;
+  pontoScheduleExempt?: boolean;
+  pontoScheduleStart?: string | null;
+  pontoSmsAllowed?: boolean;
+  pontoTeleworkDays?: number[];
+}
+
+function pontoUpdateData(fields: PontoUserFields): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const nullable = (v: string | null | undefined) => {
+    if (v === undefined) {
+      return;
+    }
+    return v === "" ? null : v;
+  };
+  if (fields.laborCostPerHour !== undefined) {
+    out.laborCostPerHour = fields.laborCostPerHour;
+  }
+  if (fields.phoneE164 !== undefined) {
+    out.phoneE164 = nullable(fields.phoneE164);
+  }
+  if (fields.pontoEnabled !== undefined) {
+    out.pontoEnabled = fields.pontoEnabled;
+  }
+  if (fields.externalWork !== undefined) {
+    out.externalWork = fields.externalWork;
+  }
+  if (fields.pontoSmsAllowed !== undefined) {
+    out.pontoSmsAllowed = fields.pontoSmsAllowed;
+  }
+  if (fields.pontoScheduleExempt !== undefined) {
+    out.pontoScheduleExempt = fields.pontoScheduleExempt;
+  }
+  if (fields.pontoTeleworkDays !== undefined) {
+    out.pontoTeleworkDays = [...new Set(fields.pontoTeleworkDays)].sort();
+  }
+  if (fields.pontoScheduleStart !== undefined) {
+    out.pontoScheduleStart = nullable(fields.pontoScheduleStart);
+  }
+  if (fields.pontoScheduleEnd !== undefined) {
+    out.pontoScheduleEnd = nullable(fields.pontoScheduleEnd);
+  }
+  return out;
+}
+
 export async function createUser(
   prisma: DbClient,
-  authApi: {
-    createUser: (args: unknown) => Promise<{ user?: { id: string } }>;
-  },
-  headers: unknown,
-  data: { username: string; email: string; password: string; role: string },
+  data: {
+    username: string;
+    email: string;
+    password: string;
+    role: string;
+  } & PontoUserFields,
   userId: string,
   callerRole: RoleType
 ) {
-  const { username, email, password, role } = data;
+  const { username, email, password, role, ...pontoFields } = data;
 
   // Only an OWNER may create another OWNER — non-owner callers can at most
   // provision TECHNICIAN / FRONT_DESK accounts.
@@ -138,38 +199,55 @@ export async function createUser(
     throw new AppError("FORBIDDEN");
   }
 
+  const normalizedEmail = email.toLowerCase();
+  const normalizedUsername = username.toLowerCase();
   const existing = await userFindFirst(prisma, {
-    OR: [{ username }, { email }],
+    OR: [{ username: normalizedUsername }, { email: normalizedEmail }],
   });
   if (existing) {
     const errorCode =
-      existing.username === username ? "USERNAME_EXISTS" : "EMAIL_EXISTS";
+      existing.username.toLowerCase() === normalizedUsername
+        ? "USERNAME_EXISTS"
+        : "EMAIL_EXISTS";
     throw new AppError(errorCode);
   }
 
-  const created = await authApi.createUser({
-    headers,
-    body: {
-      email,
-      password,
-      name: username,
-      role: role as RoleType,
-      data: {
-        username,
-        mustChangePassword: true,
-      },
-    },
-  });
-
-  if (!created?.user?.id) {
-    throw new AppError("INTERNAL_ERROR");
+  const passwordHash = await hashPassword(password);
+  const staffData = pontoUpdateData(pontoFields);
+  let user: Awaited<ReturnType<typeof userFindUniqueById>> = null;
+  try {
+    user = await prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({
+        data: {
+          ...staffData,
+          displayUsername: username,
+          email: normalizedEmail,
+          emailVerified: false,
+          isActive: true,
+          mustChangePassword: true,
+          name: username,
+          role: role as RoleType,
+          username: normalizedUsername,
+        },
+        select: USER_SELECT_NO_IMAGE,
+      });
+      await tx.account.create({
+        data: {
+          accountId: created.id,
+          password: passwordHash,
+          providerId: "credential",
+          userId: created.id,
+        },
+      });
+      return created;
+    });
+  } catch (err) {
+    const conflictMsg = uniqueUserFieldMessage(err);
+    if (conflictMsg) {
+      throw new AppError("CONFLICT", { message: conflictMsg });
+    }
+    throw err;
   }
-
-  const user = await userFindUniqueById(
-    prisma,
-    created.user.id,
-    USER_SELECT_NO_IMAGE
-  );
 
   await auditCreate(prisma, {
     action: "USER_CREATED" as Parameters<typeof auditCreate>[1]["action"],
@@ -193,6 +271,21 @@ export async function toggleStatus(
   }
   if (target.role === Role.OWNER && callerRole !== Role.OWNER) {
     throw new AppError("FORBIDDEN");
+  }
+  // Deactivation revokes sessions in the same transaction — the HTTP gate
+  // and the WS sweep both key off live session rows, so deleting them is
+  // the point where "disabled" actually takes effect for connected clients.
+  if (!isActive) {
+    return await prisma.$transaction(async (tx) => {
+      const user = await userUpdateStatus(
+        tx,
+        id,
+        isActive,
+        USER_SELECT_NO_IMAGE
+      );
+      await deleteUserSessions(tx, id);
+      return user;
+    });
   }
   return await userUpdateStatus(prisma, id, isActive, USER_SELECT_NO_IMAGE);
 }
@@ -235,34 +328,52 @@ export async function resetPassword(
 export async function updateUserProfileService(
   prisma: DbClient,
   id: string,
-  data: { name?: string; email?: string; username?: string }
+  data: {
+    name?: string;
+    email?: string;
+    username?: string;
+  } & PontoUserFields
 ) {
-  const { email, username } = data;
+  const rawUsername = data.username;
+  const email = data.email?.toLowerCase();
+  const username = data.username?.toLowerCase();
   let { name } = data;
+  let current: { name: string | null; username: string | null } | null = null;
 
   // A name that was only ever a copy of the login (the seeded owner is
   // name "Admin", username "admin") follows a username change, so the
   // greeting and job history never keep showing the old placeholder.
   if (username) {
-    const current = await userFindUniqueById(prisma, id, {
+    current = await userFindUniqueById(prisma, id, {
       name: true,
       username: true,
     });
     const placeholder =
       current?.name &&
-      current.username &&
+      current?.username &&
       current.name.trim().toLowerCase() === current.username.toLowerCase();
     const nameUntouched = name === undefined || name === current?.name;
     if (
       placeholder &&
       nameUntouched &&
-      username.toLowerCase() !== current.username?.toLowerCase()
+      username.toLowerCase() !== current?.username?.toLowerCase()
     ) {
-      name = username;
+      name = rawUsername;
     }
   }
 
-  const updateData = buildUpdateData({ name, email, username });
+  // O formulário pode reenviar o username normalizado sem o utilizador o
+  // ter editado. Só atualizamos displayUsername quando a grafia recebida
+  // difere do identificador atual; caso contrário preservaríamos mal as
+  // maiúsculas originais.
+  const shouldUpdateDisplayUsername = Boolean(
+    username && rawUsername && rawUsername !== current?.username
+  );
+  const updateData = {
+    ...buildUpdateData({ name, email, username }),
+    ...(shouldUpdateDisplayUsername ? { displayUsername: rawUsername } : {}),
+    ...pontoUpdateData(data),
+  };
 
   if (Object.keys(updateData).length === 0) {
     throw new AppError("AT_LEAST_ONE_FIELD");
@@ -291,7 +402,7 @@ export async function updateUserProfileService(
     );
     return updated;
   } catch (err) {
-    const conflictMsg = isUniqueViolation(err);
+    const conflictMsg = uniqueUserFieldMessage(err);
     if (conflictMsg) {
       throw new AppError("CONFLICT", { message: conflictMsg });
     }

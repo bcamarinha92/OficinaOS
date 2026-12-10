@@ -17,7 +17,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
 
@@ -48,9 +48,9 @@ jobs:
           $global:LASTEXITCODE = 0
           $dead = @(
             '@capacitor', '@electric-sql', '@prisma/query-plan-executor',
-            '@testing-library', '@types', '@babel', '@rolldown', '@vitest',
+            '@testing-library', '@types', '@rolldown', '@vitest',
             '@vitejs', '@biomejs', '@fontsource-variable',
-            'typescript', 'jsdom', 'lucide-react', 'jspdf', 'jspdf-autotable',
+            'typescript', 'jsdom', 'lucide-react', 'jspdf-autotable',
             'html2canvas', 'react', 'react-dom', 'react-router', 'react-i18next',
             'react-markdown', 'remark-gfm', 'rehype-highlight', 'highlight.js',
             'zustand', 'sonner', 'chart.js', 'vitest', 'vite', 'tailwindcss',
@@ -74,6 +74,15 @@ jobs:
           bun build server/index.ts --target bun --outdir "$env:RUNNER_TEMP\server-check"
           Write-Host "MARKER-A-END EXIT=$LASTEXITCODE"
           if ($LASTEXITCODE -ne 0) { throw "bun build falhou" }
+
+      - name: Probe A2 — gerar declaração de compra no bundle podado
+        timeout-minutes: 3
+        working-directory: ${{ runner.temp }}\oficinaos-portable\app
+        run: |
+          Write-Host "MARKER-A2-START"
+          bun scripts/check-trade-in-declaration.ts
+          Write-Host "MARKER-A2-END EXIT=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { throw "geração da declaração de compra falhou no bundle podado" }
 
       - name: Probe B — bun version inside bundle dir
         timeout-minutes: 2
@@ -127,7 +136,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "shim migrate deploy --help falhou" }
 
       - name: Probe G — bun run db:migrate-deploy (the real production path)
-        continue-on-error: true
         timeout-minutes: 5
         working-directory: ${{ runner.temp }}\oficinaos-portable\app
         env:
@@ -135,9 +143,13 @@ jobs:
         run: |
           Write-Host "MARKER-G-START"
           bun run db:migrate-deploy
-          Write-Host "MARKER-G-END EXIT=$LASTEXITCODE"
-          # Corre contra postgres inexistente — falha esperada com P1000,
-          # mas tem de imprimir o erro e sair, NÃO pendurar.
+          $code = $LASTEXITCODE
+          Write-Host "MARKER-G-END EXIT=$code"
+          # Corre contra postgres inexistente — falha esperada com P1001. O
+          # teste é sair dentro do timeout (não pendurar); o exit code é só
+          # informativo — zeroa-se para o step não falhar nem emitir anotação.
+          if ($code -eq 0) { Write-Host "AVISO: migrate deploy saiu com 0" }
+          $global:LASTEXITCODE = 0
 
       # Os probes A–F passam; nas 3 releases falhadas a única construção
       # diferente era a pipeline (| Out-Null / 2>&1 | Out-String) — se um
@@ -191,7 +203,6 @@ jobs:
           Write-Host "DOWNLOADS OK"
 
       - name: Probe K — réplica exata do Assemble bundle (com markers)
-        continue-on-error: true
         timeout-minutes: 15
         run: |
           $b = "$env:RUNNER_TEMP\oficinaos-portable-k"
@@ -211,9 +222,9 @@ jobs:
           Write-Host "K3 robocopy ok"
           $dead = @(
             '@capacitor', '@electric-sql', '@prisma/query-plan-executor',
-            '@testing-library', '@types', '@babel', '@rolldown', '@vitest',
+            '@testing-library', '@types', '@rolldown', '@vitest',
             '@vitejs', '@biomejs', '@fontsource-variable',
-            'typescript', 'jsdom', 'lucide-react', 'jspdf', 'jspdf-autotable',
+            'typescript', 'jsdom', 'lucide-react', 'jspdf-autotable',
             'html2canvas', 'react', 'react-dom', 'react-router', 'react-i18next',
             'react-markdown', 'remark-gfm', 'rehype-highlight', 'highlight.js',
             'zustand', 'sonner', 'chart.js', 'vitest', 'vite', 'tailwindcss',
@@ -247,6 +258,9 @@ jobs:
           Write-Host "K9 pg expanded"
           Copy-Item scripts\portable\* "$b\"
           Write-Host "K10 scripts copied"
+          # Marcador "pasta completa" — distingue falha de montagem (sem
+          # marcador → Probe M salta) de falha de compressão (Probe M corre).
+          New-Item -ItemType File -Force "$env:RUNNER_TEMP\oficinaos-portable-k.complete" | Out-Null
           # Espelha o fix no release.yml — Compress-Archive em vez de tar.
           Compress-Archive -Path "$env:RUNNER_TEMP\oficinaos-portable-k" `
             -DestinationPath oficinaos-portable.zip -CompressionLevel Optimal
@@ -269,18 +283,26 @@ jobs:
           (Get-Item "$env:RUNNER_TEMP\portable-ca.zip").Length
 
       - name: Probe M — 7z do bundle
+        # Corre mesmo se a sonda K falhar: testa um compressor alternativo
+        # sobre a pasta já montada — não depende do zip do Compress-Archive.
+        if: always()
         timeout-minutes: 10
         run: |
+          if (-not (Test-Path "$env:RUNNER_TEMP\oficinaos-portable-k.complete")) {
+            Write-Host "MARKER-M-SKIP: montagem do bundle incompleta"
+            exit 0
+          }
           Write-Host "MARKER-M-START"
           & "C:\Program Files\7-Zip\7z.exe" a -tzip "$env:RUNNER_TEMP\portable-7z.zip" "$env:RUNNER_TEMP\oficinaos-portable-k" | Select-Object -Last 5
           Write-Host "MARKER-M-END EXIT=$LASTEXITCODE"
           (Get-Item "$env:RUNNER_TEMP\portable-7z.zip").Length
 
       - name: Probe N — validar que o zip extrai limpo
-        timeout-minutes: 5
+        timeout-minutes: 10
         run: |
           Write-Host "MARKER-N-START"
-          Expand-Archive "$env:RUNNER_TEMP\portable-ca.zip" "$env:SystemDrive\portable-extract-test"
+          # 7z (já no runner) extrai muito mais rápido que Expand-Archive em zips grandes
+          & "C:\Program Files\7-Zip\7z.exe" x "$env:RUNNER_TEMP\portable-ca.zip" "-o$env:SystemDrive\portable-extract-test" | Select-Object -Last 5
           Test-Path "$env:SystemDrive\portable-extract-test\oficinaos-portable-k\app\package.json"
           Test-Path "$env:SystemDrive\portable-extract-test\oficinaos-portable-k\bun\bun.exe"
           Test-Path "$env:SystemDrive\portable-extract-test\oficinaos-portable-k\pgsql\bin\pg_ctl.exe"

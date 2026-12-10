@@ -6,6 +6,12 @@ import { phoneSchema } from "./phone.schema";
 export const CUSTOMER_NAME_MAX = 120;
 export const CUSTOMER_EMAIL_MAX = 254;
 export const CUSTOMER_TAX_ID_MAX = 20;
+export const CUSTOMER_ADDRESS_MAX = 300;
+// Fork hdt: localidade à parte da morada (como no FixBook).
+export const CUSTOMER_CITY_MAX = 120;
+// Fork hdt: 5000 (upstream 2000) — as notas importadas do FixBook juntam
+// várias fichas antigas e têm de continuar editáveis.
+export const CUSTOMER_NOTES_MAX = 5000;
 const SEARCH_MAX = 100;
 
 export const createCustomerSchema = z.object({
@@ -28,6 +34,14 @@ export const createCustomerSchema = z.object({
     .max(CUSTOMER_TAX_ID_MAX)
     .optional()
     .or(z.literal("")),
+  address: z
+    .string()
+    .trim()
+    .max(CUSTOMER_ADDRESS_MAX)
+    .optional()
+    .or(z.literal("")),
+  city: z.string().trim().max(CUSTOMER_CITY_MAX).optional().or(z.literal("")),
+  notes: z.string().trim().max(CUSTOMER_NOTES_MAX).optional().or(z.literal("")),
   whatsappConsent: z.boolean().optional(),
   // A customer with the same (normalized) phone already exists → the API
   // answers 409 with its id. Set this to reuse that customer instead.
@@ -56,6 +70,14 @@ export const updateCustomerSchema = z.object({
     .max(CUSTOMER_TAX_ID_MAX)
     .optional()
     .or(z.literal("")),
+  address: z
+    .string()
+    .trim()
+    .max(CUSTOMER_ADDRESS_MAX)
+    .optional()
+    .or(z.literal("")),
+  city: z.string().trim().max(CUSTOMER_CITY_MAX).optional().or(z.literal("")),
+  notes: z.string().trim().max(CUSTOMER_NOTES_MAX).optional().or(z.literal("")),
   whatsappConsent: z.boolean().optional(),
 });
 

@@ -5,7 +5,13 @@ import type {
 } from "@shared/types";
 import { create } from "zustand";
 import i18n from "@/i18n";
-import api, { getErrorMessage } from "@/lib/api";
+import api, { getErrorMessage, isRequestTimeout } from "@/lib/api";
+import { useShopModeStore } from "@/stores/shop-mode";
+
+// Uma gravação WhatsApp pode esperar por outra na fila do servidor e cada
+// validação externa (Cloud/Meta ou webhook Evolution) tem o seu próprio
+// timeout de 10s. 15s chegava para uma operação, mas não para a segunda.
+const WHATSAPP_MUTATION_TIMEOUT_MS = 60_000;
 
 interface OutboxLog {
   channel: string;
@@ -21,8 +27,19 @@ interface OutboxLog {
 interface InvoicingSettings {
   account: string | null;
   enabled: boolean;
+  fiscalRegion?: "ACORES" | "CONTINENTE" | "MADEIRA";
   hasApiKey: boolean;
   module: boolean;
+  normalRatePercent?: number;
+  provider?: "invoicexpress" | "moloni";
+  status?:
+    | "connected"
+    | "disconnected"
+    | "needs_company"
+    | "needs_reauth"
+    | "revoked"
+    | "unknown";
+  taxExternalId?: string | null;
   taxName: string;
 }
 
@@ -31,12 +48,38 @@ interface SmsSettings {
   gatewayUrl: string | null;
   gatewayUser: string | null;
   hasPassword: boolean;
-  inboundPath: string | null;
   moduleEnabled: boolean;
 }
 
+export interface SmsCloudDevice {
+  configured: boolean;
+  device: null | {
+    enabled: boolean;
+    gatewayDeviceId: string;
+    label: string;
+    lastSeenAt: string | null;
+    offline: boolean;
+    phoneE164: string | null;
+    webhookUrl: string;
+  };
+  entitled: boolean;
+  reachable: boolean;
+}
+
+export interface WhatsAppMigrationEvent {
+  createdAt: string;
+  id: string;
+  reason: string;
+  type: "LOCAL_FALLBACK" | "LOCAL_TOKEN_PURGED";
+}
+
 interface WhatsAppSettings {
+  botDailyCap: number;
+  botDisclaimerAccepted: boolean;
+  botSuspendedAt: string | null;
   businessId: string | null;
+  cloudConsentAccepted: boolean;
+  cloudMigrationNoticePending: boolean;
   credentialsAtCloud: boolean;
   disclaimerAccepted: boolean;
   enabled: boolean;
@@ -44,7 +87,10 @@ interface WhatsAppSettings {
   evolutionUrl: string | null;
   hasApiToken: boolean;
   hasEvolutionApiKey: boolean;
+  localDeprecationStartedAt: string | null;
+  migrationEvents: WhatsAppMigrationEvent[];
   phoneNumberId: string | null;
+  pickupReminderTemplate: string | null;
   remarketingCooldownDays: number;
   remarketingDays: number;
   remarketingEnabled: boolean;
@@ -69,6 +115,16 @@ type EvolutionStatus =
   | "unreachable"
   | "unconfigured";
 
+export interface WaTemplateStatus {
+  body?: string;
+  category?: string;
+  language?: string;
+  name: string;
+  reason?: string;
+  status: "APPROVED" | "IN_REVIEW" | "REJECTED" | "PENDING" | "MISSING";
+  syncedAt?: string;
+}
+
 interface SettingsState {
   aiSettings: AiSettings | null;
   cancelOutboxEntry: (
@@ -76,14 +132,17 @@ interface SettingsState {
   ) => Promise<{ success: boolean; message?: string }>;
   clearError: () => void;
   disconnectWhatsAppLocal: () => Promise<{ ok: boolean }>;
+  dismissWhatsAppCloudMigrationNotice: () => Promise<void>;
   error: string | null;
   fetchAiSettings: () => Promise<void>;
-  fetchInvoicingSettings: () => Promise<void>;
+  fetchInvoicingSettings: () => Promise<boolean>;
   fetchNotificationTemplates: () => Promise<void>;
   fetchOutboxLogs: () => Promise<void>;
   fetchSettings: () => Promise<void>;
   fetchShopSettings: () => Promise<void>;
+  fetchSmsCloudDevice: () => Promise<void>;
   fetchSmsSettings: () => Promise<void>;
+  fetchWaTemplates: () => Promise<void>;
   fetchWhatsAppLocalStatus: () => Promise<{ state: EvolutionStatus }>;
   fetchWhatsAppSettings: () => Promise<void>;
   invoicingSettings: InvoicingSettings | null;
@@ -91,7 +150,8 @@ interface SettingsState {
   notificationTemplates: NotificationTemplate[];
   outboxLogs: OutboxLog[];
   pairWhatsAppLocal: () => Promise<EvolutionPairingResult>;
-  registerSmsWebhook: () => Promise<{ ok: boolean; message?: string }>;
+  revokeWhatsAppCloudCredentials: () => Promise<void>;
+
   saveAiSettings: (data: {
     endpointUrl?: string;
     apiKey?: string;
@@ -103,15 +163,18 @@ interface SettingsState {
     account?: string;
     apiKey?: string;
     enabled?: boolean;
+    taxExternalId?: string;
     taxName?: string;
   }) => Promise<void>;
   saveShopSettings: (data: {
-    shopName: string;
+    shopName?: string;
+    shopMode?: "repair_shop" | "ponto_only";
     address?: string;
     phone?: string;
     countryCode?: string;
     currency?: string;
     receiptFooter?: string;
+    intakeTerms?: string;
     receiptPaper?: "58mm" | "80mm" | "a4";
     receiptShowImei?: boolean;
     receiptShowProblem?: boolean;
@@ -126,15 +189,33 @@ interface SettingsState {
     monthlyRevenueGoal?: number | null;
     reviewUrl?: string;
     embedAllowedOrigins?: string | null;
+    botAiEnabled?: boolean;
+    botAiMaxRepliesPerConv?: number;
+    botAiReplyDebounceSeconds?: number;
+    botInfoText?: string | null;
+    botAvgRepairDaysAfterPart?: number;
+    botClosedFallbackText?: string | null;
+    botWhatsAppTypingEnabled?: boolean;
+    pontoGeoLat?: number | null;
+    pontoGeoLng?: number | null;
+    pontoRadiusM?: number;
+    pontoExternalAutoApprove?: boolean;
+    pontoExternalPhotoRequired?: boolean;
+    pontoExitReminderTime?: string | null;
+    pontoPauseReminderMinutes?: number;
+    pontoInfoText?: string | null;
+    pontoWaNumber?: string | null;
+    pontoSmsNumber?: string | null;
   }) => Promise<ShopSettings>;
   saveSmsSettings: (data: {
     enabled?: boolean;
     gatewayPassword?: string;
     gatewayUrl?: string;
     gatewayUser?: string;
-  }) => Promise<{ webhookRegistered: boolean }>;
+  }) => Promise<void>;
   saveWhatsAppSettings: (data: {
     apiToken?: string;
+    cloudConsent?: boolean;
     businessId?: string;
     phoneNumberId?: string;
     enabled?: boolean;
@@ -143,11 +224,14 @@ interface SettingsState {
     remarketingDays?: number;
     remarketingCooldownDays?: number;
     remarketingTemplate?: string;
+    pickupReminderTemplate?: string;
     transport?: "meta" | "evolution";
     evolutionUrl?: string;
     evolutionInstance?: string;
     evolutionApiKey?: string;
     disclaimerAccepted?: boolean;
+    botDisclaimerAccepted?: boolean;
+    botDailyCap?: number;
   }) => Promise<void>;
   sendSmsTest: (phone?: string) => Promise<{ ok: boolean; message?: string }>;
   sendTestNotification: (templateId: string) => Promise<{
@@ -155,7 +239,13 @@ interface SettingsState {
     success: boolean;
   }>;
   shopSettings: ShopSettings | null;
+  smsCloudDevice: SmsCloudDevice | null;
   smsSettings: SmsSettings | null;
+  syncWaTemplates: () => Promise<{
+    error?: string;
+    ready: number;
+    total: number;
+  }>;
   testAiConnection: () => Promise<{ success: boolean; message: string }>;
   updateNotificationTemplate: (
     id: string,
@@ -166,8 +256,12 @@ interface SettingsState {
       isDefault?: boolean;
     }
   ) => Promise<NotificationTemplate>;
+  waTemplates: WaTemplateStatus[];
+  whatsAppCloudMigrationNoticeDismissed: boolean;
   whatsAppSettings: WhatsAppSettings | null;
 }
+
+let invoicingSettingsRequestId = 0;
 
 export const useSettingsStore = create<SettingsState>((set) => ({
   aiSettings: null,
@@ -175,7 +269,10 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   notificationTemplates: [],
   invoicingSettings: null,
   outboxLogs: [],
+  smsCloudDevice: null,
   smsSettings: null,
+  waTemplates: [],
+  whatsAppCloudMigrationNoticeDismissed: false,
   whatsAppSettings: null,
   isLoading: false,
   error: null,
@@ -252,6 +349,10 @@ export const useSettingsStore = create<SettingsState>((set) => ({
       const res = await api.put("/settings/shop", data);
       const updated = res.data as ShopSettings;
       set({ shopSettings: updated });
+      useShopModeStore.setState({
+        shopMode:
+          updated.shopMode === "ponto_only" ? "ponto_only" : "repair_shop",
+      });
       return updated;
     } catch (err: unknown) {
       const message = getErrorMessage(err, i18n.t("errors.save_shop_settings"));
@@ -296,13 +397,25 @@ export const useSettingsStore = create<SettingsState>((set) => ({
   },
 
   fetchInvoicingSettings: async () => {
+    // Aberturas seguidas do dialog «Faturar» disparam pedidos sobrepostos:
+    // só a resposta do pedido mais recente pode escrever na store, senão
+    // uma resposta antiga a chegar por último repunha a taxa obsoleta.
+    const requestId = ++invoicingSettingsRequestId;
     set({ isLoading: true, error: null });
     try {
       const res = await api.get("/settings/invoicing");
+      if (requestId !== invoicingSettingsRequestId) {
+        return false;
+      }
       set({ invoicingSettings: res.data, isLoading: false });
+      return true;
     } catch (err: unknown) {
+      if (requestId !== invoicingSettingsRequestId) {
+        return false;
+      }
       const message = getErrorMessage(err, i18n.t("errors.fetch_settings"));
       set({ isLoading: false, error: message });
+      return false;
     }
   },
 
@@ -340,16 +453,47 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     }
   },
 
+  fetchSmsCloudDevice: async () => {
+    try {
+      const res = await api.get("/settings/sms-cloud-device");
+      set({ smsCloudDevice: res.data });
+    } catch {
+      // Sem ruído — a loja pode nem estar emparelhada.
+      set({ smsCloudDevice: null });
+    }
+  },
+
+  fetchWaTemplates: async () => {
+    try {
+      const res = await api.get("/settings/whatsapp/templates");
+      set({ waTemplates: res.data.templates ?? [] });
+    } catch {
+      set({ waTemplates: [] });
+    }
+  },
+
+  syncWaTemplates: async () => {
+    try {
+      const res = await api.post("/settings/whatsapp/templates/sync");
+      const data = res.data as {
+        error?: string;
+        ready: number;
+        templates?: WaTemplateStatus[];
+        total: number;
+      };
+      set({ waTemplates: data.templates ?? [] });
+      return data;
+    } catch (err: unknown) {
+      const message = getErrorMessage(err, i18n.t("errors.save_shop_settings"));
+      return { error: message, ready: 0, total: 0 };
+    }
+  },
+
   saveSmsSettings: async (data) => {
     set({ error: null });
     try {
       const res = await api.put("/settings/sms", data);
-      const { webhookRegistered: _wr, ...settings } =
-        res.data as SmsSettings & {
-          webhookRegistered: boolean;
-        };
-      set({ smsSettings: settings });
-      return { webhookRegistered: Boolean(_wr) };
+      set({ smsSettings: res.data });
     } catch (err: unknown) {
       const message = getErrorMessage(err, i18n.t("errors.save_shop_settings"));
       set({ error: message });
@@ -369,25 +513,48 @@ export const useSettingsStore = create<SettingsState>((set) => ({
     }
   },
 
-  registerSmsWebhook: async () => {
-    set({ error: null });
-    try {
-      await api.post("/settings/sms/webhook");
-      return { ok: true };
-    } catch (err: unknown) {
-      const message = getErrorMessage(err, i18n.t("errors.sms_webhook_failed"));
-      set({ error: message });
-      return { message, ok: false };
-    }
-  },
-
   saveWhatsAppSettings: async (data) => {
     set({ error: null });
     try {
-      await api.put("/settings/whatsapp", data);
+      await api.put("/settings/whatsapp", data, {
+        timeout: WHATSAPP_MUTATION_TIMEOUT_MS,
+      });
       await useSettingsStore.getState().fetchWhatsAppSettings();
     } catch (err: unknown) {
-      const message = getErrorMessage(err, i18n.t("errors.save_shop_settings"));
+      const message = isRequestTimeout(err)
+        ? i18n.t("errors.whatsapp_mutation_timeout")
+        : getErrorMessage(err, i18n.t("errors.save_shop_settings"));
+      set({ error: message });
+      throw new Error(message);
+    }
+  },
+
+  revokeWhatsAppCloudCredentials: async () => {
+    set({ error: null });
+    try {
+      await api.post("/settings/whatsapp/cloud/revoke", undefined, {
+        timeout: WHATSAPP_MUTATION_TIMEOUT_MS,
+      });
+      await useSettingsStore.getState().fetchWhatsAppSettings();
+    } catch (err: unknown) {
+      const message = isRequestTimeout(err)
+        ? i18n.t("errors.whatsapp_mutation_timeout")
+        : getErrorMessage(err, i18n.t("whatsapp_cloud_action_failed"));
+      set({ error: message });
+      throw new Error(message);
+    }
+  },
+
+  dismissWhatsAppCloudMigrationNotice: async () => {
+    set({ error: null });
+    try {
+      await api.post("/settings/whatsapp/migration-notice/seen");
+      set({ whatsAppCloudMigrationNoticeDismissed: true });
+    } catch (err: unknown) {
+      const message = getErrorMessage(
+        err,
+        i18n.t("whatsapp_cloud_action_failed")
+      );
       set({ error: message });
       throw new Error(message);
     }

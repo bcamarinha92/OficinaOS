@@ -2,7 +2,7 @@
 ;
 ; Em CI: iscc /DMyAppVersion=<tag> /DSourceDir=<stage> installer/oficinaos.iss
 ; O stage tem de conter: app\ bun\ pgsql\ tools\ (setup-service.ps1, backup.ps1,
-; OficinaOS.exe=WinSW, OficinaOS.xml, OficinaOSTray.exe) e OficinaOS.ico.
+; WinSW.NET4.exe, WinSW.NET4.xml, OficinaOSTray.exe) e OficinaOS.ico.
 
 #define MyAppName "OficinaOS"
 #ifndef MyAppVersion
@@ -20,6 +20,16 @@ AppVerName={#MyAppName} {#MyAppVersion}
 AppPublisher=OficinaOS
 AppPublisherURL=https://oficinaos.app
 AppSupportURL=https://oficinaos.app/docs/
+VersionInfoCompany=OficinaOS
+VersionInfoDescription={#MyAppName} Installer
+VersionInfoProductName={#MyAppName}
+VersionInfoProductTextVersion={#MyAppVersion}
+VersionInfoCopyright=Copyright (c) 2026 OficinaOS contributors
+VersionInfoOriginalFileName=OficinaOS-Setup.exe
+#ifdef MyAppNumericVersion
+VersionInfoVersion={#MyAppNumericVersion}
+VersionInfoProductVersion={#MyAppNumericVersion}
+#endif
 DefaultDirName={autopf}\OficinaOS
 DefaultGroupName={#MyAppName}
 OutputDir=..\dist
@@ -62,7 +72,7 @@ Filename: "http://localhost:4000"; Description: "Abrir o OficinaOS"; \
   Flags: postinstall shellexec skipifsilent unchecked
 
 [UninstallRun]
-Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\tools\setup-service.ps1"" -Uninstall"; \
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy RemoteSigned -File ""{app}\tools\setup-service.ps1"" -Uninstall"; \
   Flags: waituntilterminated runhidden; RunOnceId: "RemoveServices"
 
 [UninstallDelete]
@@ -93,7 +103,7 @@ begin
   Result := '';
   if FileExists(ExpandConstant('{app}\tools\setup-service.ps1')) then
     Exec('powershell.exe',
-      '-NoProfile -ExecutionPolicy Bypass -File "' +
+      '-NoProfile -ExecutionPolicy RemoteSigned -File "' +
       ExpandConstant('{app}\tools\setup-service.ps1') + '" -Stop',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   // Com o tray aberto, a copia por cima falhava com exit 5 (ficheiro em uso).
@@ -113,7 +123,7 @@ begin
       'A configurar a base de dados e os serviços (pode demorar alguns minutos)...';
     WizardForm.StatusLabel.Update;
     if not Exec('powershell.exe',
-      '-NoProfile -ExecutionPolicy Bypass -File "' +
+      '-NoProfile -ExecutionPolicy RemoteSigned -File "' +
       ExpandConstant('{app}\tools\setup-service.ps1') + '"',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode) or (ResultCode <> 0) then begin
       PostInstallFailed := True;
@@ -131,7 +141,7 @@ begin
     // para o ícone voltar já e não só no próximo login. Falha não é fatal:
     // a entrada [Registry] Run arranca-o na próxima sessão na mesma.
     TrayExe := ExpandConstant('{app}\tools\OficinaOSTray.exe');
-    if FileExists(TrayExe) then
+    if FileExists(TrayExe) and (not WizardSilent()) then
       ExecAsOriginalUser(TrayExe, '', '', SW_SHOW, ewNoWait, ResultCode);
   end;
 end;

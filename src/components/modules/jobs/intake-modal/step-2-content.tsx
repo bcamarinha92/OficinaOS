@@ -1,12 +1,17 @@
 import { buildIntakeDocument } from "@shared/intake-document.js";
-import { useState } from "react";
+import { describeLoanerDevice } from "@shared/loaner-description.js";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import SignaturePad from "@/components/reports/signature-pad";
 import { Field } from "@/components/ui/field";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
+import { Textarea } from "@/components/ui/textarea";
+import { useCurrencySymbol } from "@/hooks/use-format-currency";
+import { fetchLoanerDevices, type LoanerDevice } from "@/lib/api-loaners";
 import { buildJobPayload } from "@/lib/build-job-payload";
-import AccessoriesPicker from "./accessories-picker";
+import { useSettingsStore } from "@/stores/settings";
 import FunctionalChecklist from "./functional-checklist";
 import RemoteSignatureDialog from "./remote-signature-dialog";
 import {
@@ -18,11 +23,43 @@ import {
   textareaErrorCls,
 } from "./types";
 
+function TermsLoadError({
+  onRetry,
+  t,
+}: {
+  onRetry?: () => void;
+  t: (key: string) => string;
+}) {
+  return (
+    <div className="rounded-xl bg-surface-container-lowest p-4 ring-1 ring-error/40">
+      <p className="font-body text-on-surface-variant text-xs leading-relaxed">
+        {t("intake.terms_load_error")}
+      </p>
+      {onRetry && (
+        <button
+          className="mt-3 flex items-center justify-center gap-2 rounded-xl bg-surface-container-highest px-4 py-2 font-label text-on-surface-variant text-sm transition-colors hover:bg-surface-container hover:text-on-surface"
+          onClick={onRetry}
+          type="button"
+        >
+          <Icon className="text-lg" name="refresh" />
+          {t("retry")}
+        </button>
+      )}
+    </div>
+  );
+}
+
 interface Step2Props {
+  /** Resolved once per intake by the dashboard — undefined while loading. */
+  customTerms?: string | null;
   errors: Partial<Record<keyof IntakeFormData, string>>;
   form: IntakeFormData;
   handleBlur: (field: keyof IntakeFormData) => void;
+  /** Re-run the terms fetch after a failure. */
+  onRetryTerms?: () => void;
   t: (key: string, opts?: Record<string, unknown>) => string;
+  /** Terms fetch failed — signing stays disabled until a retry succeeds. */
+  termsFailed?: boolean;
   touched: Partial<Record<keyof IntakeFormData, boolean>>;
   update: <K extends keyof IntakeFormData>(
     key: K,
@@ -31,6 +68,9 @@ interface Step2Props {
 }
 
 export default function Step2Content({
+  customTerms,
+  onRetryTerms,
+  termsFailed,
   errors,
   form,
   handleBlur,
@@ -39,12 +79,21 @@ export default function Step2Content({
   update,
 }: Step2Props) {
   const { i18n } = useTranslation();
+  // Shop-editable clauses win; empty setting falls back to the app default.
+  // O servidor volta a resolver o mesmo texto antes de congelar/assinar.
+  // undefined = still loading for THIS intake → signing stays disabled.
+  const termsLoading = customTerms === undefined;
+  const termsText = customTerms?.trim() || t("intake.terms_text");
   // The frozen intake document a remote signature session signs over — same
   // builder the server uses to verify the ficha didn't drift before submit.
+  const currencyLabel = useCurrencySymbol();
+  const shopCurrency = useSettingsStore((s) => s.shopSettings?.currency);
   const intakeDocument = buildIntakeDocument(
     buildJobPayload(form),
-    t("intake.terms_text"),
-    i18n.language
+    termsText,
+    i18n.language,
+    // Congelada no documento — o selo prova a moeda que o cliente viu.
+    shopCurrency ?? undefined
   );
   // Shown once the field was touched or the server flagged it on submit.
   const fieldError = (key: keyof IntakeFormData) =>
@@ -82,11 +131,16 @@ export default function Step2Content({
           )}
         </div>
 
-        <AccessoriesPicker
-          onChange={(v) => update("accessories", v)}
-          t={t}
-          value={form.accessories}
-        />
+        <Field id="accessories" label={t("intake.accessories_section")}>
+          <Textarea
+            id="accessories"
+            maxLength={500}
+            onChange={(e) => update("accessories", e.target.value)}
+            placeholder={t("intake.accessories_placeholder")}
+            rows={2}
+            value={form.accessories}
+          />
+        </Field>
 
         <FunctionalChecklist
           onChange={(v) => update("checklist", v)}
@@ -135,7 +189,7 @@ export default function Step2Content({
                 value={form.estimatedCost}
               />
               <span className="font-label text-on-surface-variant text-sm">
-                {t("currency_eur")}
+                {currencyLabel}
               </span>
             </div>
             {fieldError("estimatedCost") && (
@@ -167,7 +221,7 @@ export default function Step2Content({
                 value={form.deposit}
               />
               <span className="font-label text-on-surface-variant text-sm">
-                {t("currency_eur")}
+                {currencyLabel}
               </span>
             </div>
             {fieldError("deposit") && (
@@ -242,26 +296,42 @@ export default function Step2Content({
 
         <div>
           <span className={labelCls}>{t("intake.terms_title")}</span>
-          <p className="rounded-xl bg-surface-container-lowest p-4 font-body text-on-surface-variant text-xs leading-relaxed ring-1 ring-outline-variant">
-            {t("intake.terms_text")}
-          </p>
-          <div className="mt-3">
-            <SignaturePad onChange={(v) => update("signature", v)} />
-            {form.signature && (
-              <p className="ms-1 mt-1 flex items-center gap-1 font-label text-success text-xs">
-                <Icon className="text-sm" name="check_circle" />
-                {t("intake.signature_captured")}
-              </p>
-            )}
-            <button
-              className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-surface-container-highest px-4 py-2.5 font-label text-on-surface-variant text-sm transition-colors hover:bg-surface-container hover:text-on-surface"
-              onClick={() => setRemoteSignOpen(true)}
-              type="button"
-            >
-              <Icon className="text-lg" name="qr_code" />
-              {t("intake.sign_remote_button")}
-            </button>
-          </div>
+          {(() => {
+            if (termsFailed) {
+              return <TermsLoadError onRetry={onRetryTerms} t={t} />;
+            }
+            if (termsLoading) {
+              return (
+                <p className="rounded-xl bg-surface-container-lowest p-4 font-body text-on-surface-variant text-xs leading-relaxed ring-1 ring-outline-variant">
+                  {t("loading")}
+                </p>
+              );
+            }
+            return (
+              <>
+                <p className="rounded-xl bg-surface-container-lowest p-4 font-body text-on-surface-variant text-xs leading-relaxed ring-1 ring-outline-variant">
+                  {termsText}
+                </p>
+                <div className="mt-3">
+                  <SignaturePad onChange={(v) => update("signature", v)} />
+                  {form.signature && (
+                    <p className="ms-1 mt-1 flex items-center gap-1 font-label text-success text-xs">
+                      <Icon className="text-sm" name="check_circle" />
+                      {t("intake.signature_captured")}
+                    </p>
+                  )}
+                  <button
+                    className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl bg-surface-container-highest px-4 py-2.5 font-label text-on-surface-variant text-sm transition-colors hover:bg-surface-container hover:text-on-surface"
+                    onClick={() => setRemoteSignOpen(true)}
+                    type="button"
+                  >
+                    <Icon className="text-lg" name="qr_code" />
+                    {t("intake.sign_remote_button")}
+                  </button>
+                </div>
+              </>
+            );
+          })()}
           <RemoteSignatureDialog
             document={intakeDocument}
             onClose={() => setRemoteSignOpen(false)}
@@ -289,6 +359,9 @@ interface LoanerFieldProps {
   ) => void;
 }
 
+/** Same printable description the server derives — label + spec + IMEI. */
+const describeLoaner = describeLoanerDevice;
+
 function LoanerField({
   fieldError,
   form,
@@ -297,6 +370,46 @@ function LoanerField({
   update,
 }: LoanerFieldProps) {
   const active = form.hasLoanerDevice;
+  const [devices, setDevices] = useState<LoanerDevice[] | null>(null);
+
+  // Fleet list only loads when the toggle turns on — the intake modal is
+  // already heavy and most jobs never lend a unit.
+  useEffect(() => {
+    if (!active || devices !== null) {
+      return;
+    }
+    let cancelled = false;
+    fetchLoanerDevices()
+      .then((list) => {
+        if (!cancelled) {
+          setDevices(list);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setDevices([]);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [active, devices]);
+
+  const pick = (id: string) => {
+    update("loanerDeviceId", id);
+    const device = devices?.find((d) => d.id === id);
+    if (device) {
+      update("loanerNote", describeLoaner(device));
+    }
+  };
+
+  // Units already out can't be assigned — only available ones (plus the
+  // currently picked one, for hydration) show up in the picker.
+  const options =
+    devices?.filter(
+      (d) => d.status === "available" || d.id === form.loanerDeviceId
+    ) ?? [];
+
   return (
     <div className="space-y-4">
       <button
@@ -328,20 +441,41 @@ function LoanerField({
       </button>
 
       {active && (
-        <Field
-          error={fieldError("loanerNote")}
-          id="loaner-note"
-          label={t("intake.loaner_note")}
-        >
-          <Input
-            maxLength={200}
-            onBlur={() => handleBlur("loanerNote")}
-            onChange={(e) => update("loanerNote", e.target.value)}
-            placeholder={t("intake.loaner_note_placeholder")}
-            type="text"
-            value={form.loanerNote}
-          />
-        </Field>
+        <>
+          <Field
+            error={fieldError("loanerDeviceId")}
+            id="loaner-device"
+            label={t("intake.loaner_pick")}
+          >
+            <Select
+              id="loaner-device"
+              onBlur={() => handleBlur("loanerDeviceId")}
+              onChange={(e) => pick(e.target.value)}
+              value={form.loanerDeviceId}
+            >
+              <option value="">{t("intake.loaner_pick_none")}</option>
+              {options.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {describeLoaner(d)}
+                </option>
+              ))}
+            </Select>
+          </Field>
+          <Field
+            error={fieldError("loanerNote")}
+            id="loaner-note"
+            label={t("intake.loaner_note")}
+          >
+            <Input
+              maxLength={360}
+              onBlur={() => handleBlur("loanerNote")}
+              onChange={(e) => update("loanerNote", e.target.value)}
+              placeholder={t("intake.loaner_note_placeholder")}
+              type="text"
+              value={form.loanerNote}
+            />
+          </Field>
+        </>
       )}
     </div>
   );

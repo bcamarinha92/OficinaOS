@@ -2,11 +2,16 @@ import { PAYMENT_METHODS } from "@shared/constants";
 import type { Payment } from "@shared/types";
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { Can } from "@/components/modules/can";
 import AddPaymentDialog from "@/components/modules/jobs/add-payment-dialog";
+import FaturarDialog from "@/components/modules/jobs/faturar-dialog";
 import { Icon } from "@/components/ui/icon";
 import { useFormatCurrency } from "@/hooks/use-format-currency";
-import { fetchInvoicingStatus, issueJobInvoice } from "@/lib/api-invoicing";
+import {
+  fetchInvoicingStatus,
+  recheckInvoiceSettlement,
+} from "@/lib/api-invoicing";
 import { useJobsStore } from "@/stores/jobs";
 
 const POD_METHODS = PAYMENT_METHODS;
@@ -17,25 +22,55 @@ const POD_HIDDEN_STATUSES = new Set([
   "RETURNED",
 ]);
 
+interface FaturarJobPayload {
+  balanceDue: number;
+  customerEmail: string | null;
+  customerName: string;
+  depositAmount: number;
+  deviceModel: string;
+  id: string;
+  jobCode: string;
+  lines: {
+    kind: "repair" | "part";
+    name: string;
+    quantity: number;
+    total: number;
+    isAccessory?: boolean;
+  }[];
+  status: string;
+}
+
 interface JobPaymentsSectionProps {
   balanceDue: number;
+  faturarJob?: FaturarJobPayload;
+  invoiceDocId: string | null;
+  invoiceDocType: "FS" | "FR";
   invoiced: boolean;
   invoiceNumber: string | null;
   invoicePermalink: string | null;
+  invoiceSettlementPending: boolean;
   jobId: string;
   onChanged: () => void;
   paymentOnDeliveryMethod: string | null;
+  // Bumped (job.updatedAt) whenever the job mutates server-side — e.g. a
+  // delivery that records a payment — so this list refetches, not only on mount.
+  refreshKey: string;
   status: string;
 }
 
 export default function JobPaymentsSection({
   balanceDue,
+  faturarJob,
+  invoiceDocId,
+  invoiceDocType,
   invoiceNumber,
   invoicePermalink,
+  invoiceSettlementPending,
   invoiced,
   jobId,
   onChanged,
   paymentOnDeliveryMethod,
+  refreshKey,
   status,
 }: JobPaymentsSectionProps) {
   const { t } = useTranslation();
@@ -48,8 +83,8 @@ export default function JobPaymentsSection({
   const [podError, setPodError] = useState<string | undefined>();
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [invoicingReady, setInvoicingReady] = useState(false);
-  const [invoiceBusy, setInvoiceBusy] = useState(false);
-  const [invoiceError, setInvoiceError] = useState<string | null>(null);
+  const [settlementBusy, setSettlementBusy] = useState(false);
+  const [showFaturar, setShowFaturar] = useState(false);
 
   useEffect(() => {
     fetchInvoicingStatus()
@@ -69,8 +104,10 @@ export default function JobPaymentsSection({
   }, [jobId]);
 
   useEffect(() => {
-    fetchPayments();
-  }, [fetchPayments]);
+    if (refreshKey) {
+      fetchPayments();
+    }
+  }, [fetchPayments, refreshKey]);
 
   const handleRemove = useCallback(
     async (paymentId: string) => {
@@ -124,22 +161,47 @@ export default function JobPaymentsSection({
     }
   }, [jobId, onChanged, t]);
 
-  const handleIssueInvoice = useCallback(async () => {
-    setInvoiceBusy(true);
-    setInvoiceError(null);
+  const handleIssueInvoice = useCallback(() => {
+    setShowFaturar(true);
+  }, []);
+
+  const handleRecheckSettlement = useCallback(async () => {
+    if (!invoiceDocId) {
+      return;
+    }
+    setSettlementBusy(true);
     try {
-      await issueJobInvoice(jobId);
+      const result = await recheckInvoiceSettlement(
+        invoiceDocType,
+        invoiceDocId
+      );
+      if (result.settled) {
+        toast.success(t("payments.invoice_settlement_confirmed"));
+      } else {
+        toast.warning(t("payments.invoice_settlement_still_pending"));
+      }
       onChanged();
     } catch {
-      setInvoiceError(t("payments.invoice_failed"));
+      toast.error(t("payments.invoice_settlement_recheck_failed"));
     } finally {
-      setInvoiceBusy(false);
+      setSettlementBusy(false);
     }
-  }, [jobId, onChanged, t]);
+  }, [invoiceDocId, invoiceDocType, onChanged, t]);
+
+  // T6 — faturada: acrescentar pagamentos é permitido até ao saldo em
+  // falta; retirar/alterar os registados e marcar PD fica bloqueado (a
+  // correção fiscal é nota de crédito, nunca edição direta dos valores).
+  // DESMARCAR PD continua possível — bloquear deixava a marcação presa e
+  // a entrega registava como pago um saldo por receber.
+  const paymentsLocked = invoiced;
+
+  // Resíduos de vírgula flutuante (79,90 + 9,90 = 89,7999…) não são saldo:
+  // comparações e avisos usam sempre o valor arredondado ao cêntimo.
+  const balanceDueCents = Math.round(balanceDue * 100);
 
   const canMarkPod =
-    !paymentOnDeliveryMethod &&
-    balanceDue > 0 &&
+    !(paymentsLocked || paymentOnDeliveryMethod) &&
+    balanceDueCents > 0 &&
     !POD_HIDDEN_STATUSES.has(status);
 
   // A fiscal document makes sense once the repair is finished/delivered —
@@ -255,6 +317,23 @@ export default function JobPaymentsSection({
               number: invoiceNumber ?? "—",
             })}
           </span>
+          {invoiceSettlementPending && invoiceDocId && (
+            <>
+              <span className="w-full font-body text-on-surface-variant text-xs">
+                {t("payments.invoice_settlement_pending")}
+              </span>
+              <Can perm={{ payments: ["create"] }}>
+                <button
+                  className="min-h-[36px] rounded-lg bg-primary px-3 font-bold text-on-primary text-xs transition-colors hover:bg-primary/90 disabled:opacity-50"
+                  disabled={settlementBusy}
+                  onClick={handleRecheckSettlement}
+                  type="button"
+                >
+                  {t("payments.invoice_settlement_recheck")}
+                </button>
+              </Can>
+            </>
+          )}
           {invoicePermalink && (
             <a
               className="min-h-[36px] rounded-lg px-3 py-2 font-bold text-primary text-xs transition-colors hover:bg-primary/10"
@@ -272,7 +351,6 @@ export default function JobPaymentsSection({
         {canInvoice && (
           <button
             className="mt-3 inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-primary/30 bg-primary-container/40 px-3 font-bold text-primary text-xs transition-colors hover:bg-primary-container/60 disabled:opacity-50"
-            disabled={invoiceBusy}
             onClick={handleIssueInvoice}
             type="button"
           >
@@ -281,10 +359,6 @@ export default function JobPaymentsSection({
           </button>
         )}
       </Can>
-
-      {invoiceError && (
-        <p className="mt-2 font-label text-error text-xs">{invoiceError}</p>
-      )}
 
       {podError && (
         <p className="mt-2 font-label text-error text-xs">{podError}</p>
@@ -337,7 +411,8 @@ export default function JobPaymentsSection({
                 ) : (
                   <button
                     aria-label={t("payments.remove")}
-                    className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-outline transition-colors hover:bg-surface-container-high hover:text-error"
+                    className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-full text-outline transition-colors hover:bg-surface-container-high hover:text-error disabled:opacity-40"
+                    disabled={paymentsLocked}
                     onClick={() => setConfirmingId(p.id)}
                     type="button"
                   >
@@ -354,6 +429,15 @@ export default function JobPaymentsSection({
         <p className="mt-2 font-body text-on-surface-variant text-sm">
           {t("payments.empty")}
         </p>
+      )}
+
+      {faturarJob && (
+        <FaturarDialog
+          job={faturarJob}
+          onChanged={onChanged}
+          onClose={() => setShowFaturar(false)}
+          open={showFaturar}
+        />
       )}
 
       <AddPaymentDialog

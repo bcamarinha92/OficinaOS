@@ -43,6 +43,9 @@ function fakePrisma(overrides: Record<string, unknown> = {}) {
       aggregate: vi.fn(async () => ({ _sum: { total: 123.45 } })),
     },
     customer: { count: vi.fn(async () => 2) },
+    shopSettings: {
+      findUnique: vi.fn(async () => ({ timezone: "Europe/Lisbon" })),
+    },
     ...overrides,
   };
   return base as never;
@@ -56,7 +59,11 @@ beforeEach(() => {
 describe("computeDailyMetrics", () => {
   it("aggregates payments, jobs, sales and customers for the day", async () => {
     const prisma = fakePrisma();
-    const m = await computeDailyMetrics(prisma, new Date(2026, 9, 14, 15, 30));
+    const m = await computeDailyMetrics(
+      prisma,
+      "Europe/Lisbon",
+      new Date(2026, 9, 14, 15, 30)
+    );
 
     expect(m).toEqual({
       date: "2026-10-14",
@@ -72,7 +79,7 @@ describe("computeDailyMetrics", () => {
 
   it("queries use local-day bounds, not UTC", async () => {
     const prisma = fakePrisma();
-    await computeDailyMetrics(prisma, new Date(2026, 0, 5, 23, 59));
+    await computeDailyMetrics(prisma, "UTC", new Date(2026, 0, 5, 23, 59));
 
     const p = prisma as unknown as {
       salePayment: { aggregate: ReturnType<typeof vi.fn> };
@@ -82,8 +89,8 @@ describe("computeDailyMetrics", () => {
       gte: Date;
       lt: Date;
     };
-    expect(range.gte.getHours()).toBe(0);
-    expect(range.gte.getMinutes()).toBe(0);
+    expect(range.gte.getUTCHours()).toBe(0);
+    expect(range.gte.getUTCMinutes()).toBe(0);
     expect(range.lt.getTime() - range.gte.getTime()).toBe(86_400_000);
 
     // activeJobs is a point-in-time count — no date filter, excludes finals.
@@ -124,6 +131,31 @@ describe("syncShopMetrics", () => {
     // dates must differ (yesterday, today) in local YYYY-MM-DD form
     expect(days[0].date).not.toBe(days[1].date);
     expect(days[0].date).toMatch(DATE_RE);
+  });
+
+  it("ontem é o dia civil anterior mesmo em fusos UTC+14 (Kiritimati)", async () => {
+    // 2026-03-02 10:00 UTC = 2026-03-03 00:00 em Kiritimati. «Hoje» é
+    // 2026-03-03; «ontem» tem de ser 2026-03-02 — com o meio-dia UTC antigo,
+    // o instante caía já em 03-03 e «ontem» duplicava hoje.
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-03-02T10:00:00.000Z"));
+    try {
+      const prisma = fakePrisma({
+        shopSettings: {
+          findUnique: vi.fn(async () => ({ timezone: "Pacific/Kiritimati" })),
+        },
+      });
+      await syncShopMetrics(prisma, "https://cloud", "tok", log);
+      const days = (
+        mocks.cloudFetch.mock.calls[0][2] as {
+          body: { days: { date: string }[] };
+        }
+      ).body.days;
+      expect(days[0].date).toBe("2026-03-02");
+      expect(days[1].date).toBe("2026-03-03");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("warns and continues when the cloud is unreachable", async () => {

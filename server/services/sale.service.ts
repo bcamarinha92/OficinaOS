@@ -1,5 +1,6 @@
 import type { PrismaClient } from "@generated/client";
 import { AppError } from "@shared/errors/app-error.js";
+import { normalVatRatePercent } from "@shared/fiscal.js";
 import type { CreateSaleInput } from "@shared/schemas/sale.schema";
 import type { FastifyInstance } from "fastify";
 import {
@@ -8,6 +9,7 @@ import {
   findCatalogPartsByIds,
   findSaleSortKey,
 } from "../repositories/sale.repository.js";
+import { getOrCreateShopSettings } from "../repositories/settings.repository.js";
 import { createStockMovement } from "../repositories/stock-movement.repository.js";
 import {
   keysetOrderBy,
@@ -21,6 +23,151 @@ import { markStoreDirty } from "./storefront.service.js";
 export interface CreateSaleResult {
   id: string;
   saleCode: string;
+}
+
+interface PreparedSaleItem {
+  balanceAfter: number;
+  category: string;
+  itemCode: string | null;
+  lineCents: number;
+  lineTotal: number;
+  marginScheme: boolean;
+  name: string;
+  partId: string | null;
+  quantity: number;
+  tradeInId: string | null;
+  unitCostAtUse: number | null;
+  unitPrice: number;
+}
+
+function resolveSaleItemCode(
+  catalogCode: string | undefined,
+  tradeInCode: string | undefined,
+  partId: string | undefined
+): string | null {
+  if (catalogCode) {
+    return catalogCode;
+  }
+  if (tradeInCode) {
+    return tradeInCode;
+  }
+  return partId ? null : "ACC-GENERICO";
+}
+
+async function decrementSaleStock(
+  tx: Parameters<Parameters<PrismaClient["$transaction"]>[0]>[0],
+  items: PreparedSaleItem[]
+): Promise<void> {
+  for (const item of items) {
+    if (!item.partId) {
+      continue;
+    }
+    const updated = await decrementStock(tx, item.partId, item.quantity);
+    if (!updated) {
+      throw new AppError("INSUFFICIENT_STOCK");
+    }
+    item.balanceAfter = updated.balanceAfter;
+    if (!item.tradeInId) {
+      item.unitCostAtUse = updated.costPrice;
+    }
+  }
+}
+
+async function writeSaleStockMovements(
+  tx: Parameters<Parameters<PrismaClient["$transaction"]>[0]>[0],
+  items: PreparedSaleItem[],
+  userId: string
+): Promise<void> {
+  for (const item of items) {
+    if (!item.partId) {
+      continue;
+    }
+    await createStockMovement(tx, {
+      balanceAfter: item.balanceAfter,
+      createdById: userId,
+      partId: item.partId,
+      quantity: -item.quantity,
+      type: "CONSUMPTION",
+    });
+  }
+}
+
+async function claimTradeInsForSale(
+  tx: Parameters<Parameters<PrismaClient["$transaction"]>[0]>[0],
+  tradeInIds: string[]
+): Promise<void> {
+  for (const tradeInId of tradeInIds) {
+    const claimed = await tx.tradeIn.updateMany({
+      data: { status: "SOLD" },
+      where: { id: tradeInId, status: "PURCHASED" },
+    });
+    if (claimed.count === 0) {
+      throw new AppError("TRADE_IN_INVALID_STATE");
+    }
+  }
+}
+
+function resalePriceCents(value: unknown): number | null {
+  const price = Number(value);
+  if (!Number.isFinite(price) || price <= 0) {
+    return null;
+  }
+  return Math.round(price * 100);
+}
+
+function assertTradeInPriceAllowed(
+  tradeIn: { resalePrice?: unknown } | undefined,
+  unitPrice: number,
+  canOverridePrice: boolean
+): void {
+  if (canOverridePrice) {
+    return;
+  }
+  const resaleCents = resalePriceCents(tradeIn?.resalePrice);
+  if (resaleCents === null) {
+    throw new AppError("TRADE_IN_RESALE_PRICE_REQUIRED");
+  }
+  if (Math.round(unitPrice * 100) !== resaleCents) {
+    throw new AppError("FORBIDDEN");
+  }
+}
+
+function assertTradeInPriceMatchesSeen(
+  item: { seenResalePrice?: number | null },
+  tradeIn: { resalePrice?: unknown } | undefined
+): void {
+  if (item.seenResalePrice === undefined) {
+    return;
+  }
+  const seenCents = resalePriceCents(item.seenResalePrice);
+  if (seenCents !== resalePriceCents(tradeIn?.resalePrice)) {
+    throw new AppError("TRADE_IN_RESALE_PRICE_CHANGED");
+  }
+}
+
+async function assertTradeInPricesInsideTransaction(
+  tx: Parameters<Parameters<PrismaClient["$transaction"]>[0]>[0],
+  input: CreateSaleInput,
+  canOverridePrice: boolean
+): Promise<void> {
+  const tradeInIds = input.items
+    .map((item) => item.tradeInId)
+    .filter((id): id is string => Boolean(id));
+  if (tradeInIds.length === 0) {
+    return;
+  }
+  const tradeIns = await tx.tradeIn.findMany({
+    where: { id: { in: tradeInIds } },
+  });
+  const tradeInById = new Map(tradeIns.map((tradeIn) => [tradeIn.id, tradeIn]));
+  for (const item of input.items) {
+    if (!item.tradeInId) {
+      continue;
+    }
+    const tradeIn = tradeInById.get(item.tradeInId);
+    assertTradeInPriceMatchesSeen(item, tradeIn);
+    assertTradeInPriceAllowed(tradeIn, item.unitPrice, canOverridePrice);
+  }
 }
 
 /**
@@ -47,11 +194,54 @@ export async function create(
     : [];
   const catalogById = new Map(catalogParts.map((p) => [p.id, p]));
 
+  const tradeInIds = [
+    ...new Set(
+      input.items.map((i) => i.tradeInId).filter((id): id is string => !!id)
+    ),
+  ];
+  if (tradeInIds.length !== input.items.filter((i) => i.tradeInId).length) {
+    throw new AppError("VALIDATION_ERROR");
+  }
+  const tradeIns = tradeInIds.length
+    ? await prisma.tradeIn.findMany({ where: { id: { in: tradeInIds } } })
+    : [];
+  const tradeInById = new Map(tradeIns.map((ti) => [ti.id, ti]));
+  for (const item of input.items) {
+    if (!item.tradeInId) {
+      continue;
+    }
+    const tradeIn = tradeInById.get(item.tradeInId);
+    if (!tradeIn || tradeIn.status !== "PURCHASED") {
+      throw new AppError("TRADE_IN_INVALID_STATE");
+    }
+    if (item.quantity !== 1) {
+      throw new AppError("VALIDATION_ERROR");
+    }
+  }
+
+  // Só vale a pena ler as definições quando há uma revenda M13 na venda.
+  const settings = tradeInIds.length
+    ? await getOrCreateShopSettings(prisma)
+    : null;
+  const normalRatePercent = settings
+    ? normalVatRatePercent(settings.fiscalRegion)
+    : null;
   const toCents = (n: number) => Math.round(n * 100);
   const items = input.items.map((item) => {
     const part = item.partId ? catalogById.get(item.partId) : undefined;
     if (item.partId && !part) {
       throw new AppError("PART_NOT_FOUND");
+    }
+    const tradeInForPricing = item.tradeInId
+      ? tradeInById.get(item.tradeInId)
+      : undefined;
+    if (item.tradeInId) {
+      assertTradeInPriceMatchesSeen(item, tradeInForPricing);
+      assertTradeInPriceAllowed(
+        tradeInForPricing,
+        item.unitPrice,
+        Boolean(options?.canOverridePrice)
+      );
     }
     // Catalog lines bill at the catalog price unless the caller holds
     // parts:overridePrice; ad-hoc lines (no partId) keep the entered price.
@@ -67,14 +257,24 @@ export async function create(
     // end, so 3×0.10 + 1×0.20 lands on exactly 0.5 instead of drifting in
     // floats.
     const lineCents = toCents(item.unitPrice) * item.quantity;
+    const tradeIn = item.tradeInId
+      ? tradeInById.get(item.tradeInId)
+      : undefined;
     return {
       balanceAfter: 0,
       category: item.category,
+      itemCode: resolveSaleItemCode(part?.code, tradeIn?.code, item.partId),
       lineCents,
       lineTotal: lineCents / 100,
+      marginScheme: Boolean(tradeIn),
       name: item.name,
       partId: item.partId ?? null,
       quantity: item.quantity,
+      tradeInId: item.tradeInId ?? null,
+      unitCostAtUse:
+        tradeIn?.purchasePrice === null || tradeIn?.purchasePrice === undefined
+          ? null
+          : Number(tradeIn.purchasePrice),
       unitPrice: item.unitPrice,
     };
   });
@@ -88,43 +288,40 @@ export async function create(
       // Atomic decrement: abort the whole sale if any catalog line is short.
       // RETURNING gives the exact post-decrement balance for the movement
       // ledger — a pre-read snapshot would drift under concurrent sales.
-      for (const item of items) {
-        if (!item.partId) {
-          continue;
-        }
-        const updated = await decrementStock(tx, item.partId, item.quantity);
-        if (!updated) {
-          throw new AppError("INSUFFICIENT_STOCK");
-        }
-        item.balanceAfter = updated.balanceAfter;
-      }
+      await decrementSaleStock(tx, items);
 
       const saleCode = await generateSaleCode(tx);
-
       // Ledger entry per catalog line: POS consumption feeds the same
       // ledger as repair consumption, powering restock analytics.
-      for (const item of items) {
-        if (!item.partId) {
-          continue;
-        }
-        await createStockMovement(tx, {
-          balanceAfter: item.balanceAfter,
-          createdById: userId,
-          partId: item.partId,
-          quantity: -item.quantity,
-          type: "CONSUMPTION",
-        });
-      }
+      await writeSaleStockMovements(tx, items, userId);
+      // Vender uma retoma é atómico com a venda: se a emissão/escrita local
+      // falhar e a transação revertar, o equipamento volta a PURCHASED.
+      await claimTradeInsForSale(tx, tradeInIds);
+      // A atualização para SOLD bloqueia a linha até ao commit. Reler aqui
+      // serializa contra a edição do preço de revenda: se ela ganhar a corrida,
+      // esta leitura vê o preço novo e a venda inteira reverte com 409.
+      await assertTradeInPricesInsideTransaction(
+        tx,
+        input,
+        Boolean(options?.canOverridePrice)
+      );
 
       const created = await createSale(tx, {
         saleCode,
         items: {
           create: items.map((item) => ({
             category: item.category,
+            itemCode: item.itemCode,
             lineTotal: item.lineTotal,
             name: item.name,
             part: item.partId ? { connect: { id: item.partId } } : undefined,
             quantity: item.quantity,
+            unitCostAtUse: item.unitCostAtUse,
+            taxExemptionReason: item.marginScheme ? "M13" : null,
+            marginVatRatePercent: item.marginScheme ? normalRatePercent : null,
+            tradeIn: item.tradeInId
+              ? { connect: { id: item.tradeInId } }
+              : undefined,
             unitPrice: item.unitPrice,
           })),
         },

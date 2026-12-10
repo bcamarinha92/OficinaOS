@@ -264,7 +264,7 @@ export default function HelpPage() {
               {t("help_address_loopback_warning")}
             </p>
           )}
-          {qrDataUrl && (
+          {qrDataUrl && !shareIsLoopback && (
             <div className="mt-4 flex items-center gap-4">
               <img
                 alt={t("help_qr_alt")}
@@ -327,6 +327,35 @@ export default function HelpPage() {
           />
           <p className="mt-4 rounded-xl bg-surface-container px-4 py-3 text-on-surface-variant text-xs">
             {t("help_remote_none")}
+          </p>
+        </Section>
+
+        <Section icon="draw" title={t("help_sign_title")}>
+          <p className="mb-4 text-on-surface-variant text-sm">
+            {t("help_sign_intro")}
+          </p>
+          <Steps
+            keys={["help_sign_step1", "help_sign_step2", "help_sign_step3"]}
+          />
+          <p className="mt-4 rounded-xl bg-surface-container px-4 py-3 text-on-surface-variant text-xs">
+            {t("help_sign_note")}
+          </p>
+        </Section>
+
+        <Section icon="local_shipping" title={t("help_external_title")}>
+          <p className="mb-4 text-on-surface-variant text-sm">
+            {t("help_external_intro")}
+          </p>
+          <Steps
+            keys={[
+              "help_external_step1",
+              "help_external_step2",
+              "help_external_step3",
+              "help_external_step4",
+            ]}
+          />
+          <p className="mt-4 rounded-xl bg-surface-container px-4 py-3 text-on-surface-variant text-xs">
+            {t("help_external_note")}
           </p>
         </Section>
 

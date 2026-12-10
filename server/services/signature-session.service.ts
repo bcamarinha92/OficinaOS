@@ -8,6 +8,14 @@ import {
   type IntakeDocumentSource,
   publicDocumentView,
 } from "@shared/intake-document.js";
+import {
+  LOANER_AGREEMENT_DOC_KIND,
+  type LoanerAgreementDocument,
+  type LoanerAgreementSource,
+  loanerAgreementMatches,
+  publicLoanerAgreementView,
+} from "@shared/loaner-agreement-document.js";
+import { SIGNATURE_DATA_URL_RE } from "@shared/schemas/signature.schema.js";
 
 // The QR is photographed easily and the bearer token is the only secret, so
 // the window stays short — a fresh session is one click away in the modal.
@@ -15,12 +23,11 @@ const SESSION_TTL_MS = 15 * 60 * 1000;
 const TOKEN_RE = /^[a-f0-9]{64}$/;
 // canvas.toDataURL("image/png") output — a stroke on a mostly-blank canvas is
 // tens of KB; 500 KB rejects anything that is not a real signature.
-const MAX_SIGNATURE_BYTES = 500 * 1024;
-const SIGNATURE_DATA_URL_RE = /^data:image\/png;base64,[A-Za-z0-9+/=]+$/;
+export const MAX_SIGNATURE_BYTES = 500 * 1024;
 
 /** sha256 of the canonical document + the signature image — the job's proof. */
 export function intakeDocumentHash(
-  document: IntakeDocument,
+  document: unknown,
   signatureDataUrl: string
 ): string {
   return createHash("sha256")
@@ -39,13 +46,26 @@ export function documentMatches(
   if (!frozen) {
     return false;
   }
-  const rebuilt = buildIntakeDocument(input, frozen.termsText, frozen.locale);
+  // A moeda não é input do utilizador — vem sempre do snapshot para o
+  // campo nunca causar falso drift; o selo cobre-a por estar no snapshot.
+  const rebuilt = buildIntakeDocument(
+    input,
+    frozen.termsText,
+    frozen.locale,
+    frozen.currency
+  );
   return canonicalize(rebuilt) === canonicalize(frozen);
+}
+
+export interface IntakeTermsProvenance {
+  updatedAt: Date | null;
+  version: number;
 }
 
 export async function createSignatureSession(
   prisma: PrismaClient,
-  document?: IntakeDocument
+  document?: IntakeDocument | LoanerAgreementDocument,
+  termsProvenance?: IntakeTermsProvenance
 ) {
   // Lazy cleanup — dead sessions hold a signature image and are worthless.
   await prisma.signatureSession.deleteMany({
@@ -55,7 +75,11 @@ export async function createSignatureSession(
     data: {
       token: randomBytes(32).toString("hex"),
       snapshot: (document ?? undefined) as Prisma.InputJsonValue | undefined,
+      // LAN links live 15 min; a cloud-relayed session is extended to the
+      // remote TTL by the route once the cloud accepts it.
       expiresAt: new Date(Date.now() + SESSION_TTL_MS),
+      intakeTermsUpdatedAt: termsProvenance?.updatedAt ?? null,
+      intakeTermsVersion: termsProvenance?.version ?? null,
     },
   });
   return { token: session.token, expiresAt: session.expiresAt };
@@ -83,6 +107,7 @@ export async function getSignatureSession(prisma: PrismaClient, token: string) {
     signed: session.signatureDataUrl !== null,
     signatureDataUrl: session.signatureDataUrl,
     expiresAt: session.expiresAt,
+    relayed: session.relayed,
   };
 }
 
@@ -102,11 +127,20 @@ export async function getPublicSignatureSession(
   if (!session || session.expiresAt < new Date()) {
     throw new AppError("SIGNATURE_SESSION_EXPIRED");
   }
+  const snapshot = session.snapshot as unknown as
+    | IntakeDocument
+    | LoanerAgreementDocument
+    | null;
+  let document: Record<string, unknown> | null = null;
+  if (snapshot) {
+    document =
+      (snapshot as LoanerAgreementDocument).doc === LOANER_AGREEMENT_DOC_KIND
+        ? publicLoanerAgreementView(snapshot as LoanerAgreementDocument)
+        : publicDocumentView(snapshot as IntakeDocument);
+  }
   return {
     signed: session.signatureDataUrl !== null,
-    document: session.snapshot
-      ? publicDocumentView(session.snapshot as unknown as IntakeDocument)
-      : null,
+    document,
   };
 }
 
@@ -114,7 +148,7 @@ export async function submitSignatureSession(
   prisma: PrismaClient,
   token: string,
   signatureDataUrl: unknown,
-  meta: { ip?: string; userAgent?: string } = {}
+  meta: { ip?: string; userAgent?: string; signedAt?: Date } = {}
 ) {
   assertUsableToken(token);
   if (
@@ -137,9 +171,8 @@ export async function submitSignatureSession(
     throw new AppError("SIGNATURE_ALREADY_SUBMITTED");
   }
 
-  const snapshot = session.snapshot as unknown as IntakeDocument | null;
-  const documentHash = snapshot
-    ? intakeDocumentHash(snapshot, signatureDataUrl)
+  const documentHash = session.snapshot
+    ? intakeDocumentHash(session.snapshot, signatureDataUrl)
     : null;
 
   // Atomic single-use: two racing submits can't both claim the slot.
@@ -148,7 +181,9 @@ export async function submitSignatureSession(
     data: {
       signatureDataUrl,
       documentHash,
-      signedAt: new Date(),
+      // Cloud replies carry the moment the customer actually signed — the
+      // poller can lag for hours; LAN submits keep the receive-time default.
+      signedAt: meta.signedAt ?? new Date(),
       signerIp: meta.ip ?? null,
       signerUserAgent: meta.userAgent ?? null,
     },
@@ -181,6 +216,34 @@ export async function consumeSignatureSession(
     throw new AppError("VALIDATION_ERROR");
   }
   if (!documentMatches(session.snapshot, input)) {
+    throw new AppError("SIGNATURE_STALE");
+  }
+  await prisma.signatureSession.delete({ where: { id: session.id } });
+  return session;
+}
+
+/**
+ * Same consume for the loaner agreement: the job's current data must rebuild
+ * the exact snapshot the customer signed — a swapped unit, edited note or
+ * changed customer makes the signature stale instead of silently covering
+ * different content.
+ */
+export async function consumeLoanerSignatureSession(
+  prisma: Pick<PrismaClient, "signatureSession">,
+  token: string,
+  source: LoanerAgreementSource
+) {
+  assertUsableToken(token);
+  const session = await prisma.signatureSession.findUnique({
+    where: { token },
+  });
+  if (!session || session.expiresAt < new Date()) {
+    throw new AppError("SIGNATURE_SESSION_EXPIRED");
+  }
+  if (!(session.signatureDataUrl && session.signedAt)) {
+    throw new AppError("VALIDATION_ERROR");
+  }
+  if (!loanerAgreementMatches(session.snapshot, source)) {
     throw new AppError("SIGNATURE_STALE");
   }
   await prisma.signatureSession.delete({ where: { id: session.id } });

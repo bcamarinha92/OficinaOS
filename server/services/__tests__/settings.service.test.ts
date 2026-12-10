@@ -11,7 +11,8 @@ import {
 } from "../settings.service";
 
 function mockPrisma() {
-  return {
+  const prisma = {
+    $transaction: vi.fn(async (fn: (tx: unknown) => unknown) => fn(prisma)),
     aiSettings: {
       findUnique: vi.fn(),
       upsert: vi.fn(),
@@ -20,12 +21,17 @@ function mockPrisma() {
       findUnique: vi.fn(),
       upsert: vi.fn(),
     },
+    notificationOutbox: {
+      findMany: vi.fn(),
+      update: vi.fn(),
+    },
     notificationTemplate: {
       findMany: vi.fn(),
       findUnique: vi.fn(),
       update: vi.fn(),
     },
-  } as unknown as PrismaClient;
+  };
+  return prisma as unknown as PrismaClient;
 }
 
 // Mock global fetch
@@ -133,16 +139,20 @@ describe("getShopSettings", () => {
       prisma.shopSettings.findUnique as ReturnType<typeof vi.fn>
     ).mockResolvedValue({
       address: "123 Main St",
+      cloudShopTokenEncrypted: "v1:cloud:ciphertext",
       currency: "EUR",
       id: "default",
       phone: "+351912345678",
       shopName: "TechFix Repair",
+      tradeTokenEncrypted: "v1:trade:ciphertext",
     });
 
     const result = await getShopSettings(prisma);
 
     expect(result).toHaveProperty("shopName", "TechFix Repair");
     expect(result).toHaveProperty("currency", "EUR");
+    expect(result).not.toHaveProperty("cloudShopTokenEncrypted");
+    expect(result).not.toHaveProperty("tradeTokenEncrypted");
   });
 });
 
@@ -153,15 +163,86 @@ describe("upsertShopSettings", () => {
     prisma = mockPrisma();
   });
 
-  it("upserts shop settings", async () => {
+  it("upserts shop settings without returning encrypted integration tokens", async () => {
     (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      cloudShopTokenEncrypted: "v1:cloud:ciphertext",
       id: "default",
       shopName: "New Shop",
+      tradeTokenEncrypted: "v1:trade:ciphertext",
     });
 
     const result = await upsertShopSettings(prisma, { shopName: "New Shop" });
 
     expect(result).toHaveProperty("shopName", "New Shop");
+    expect(result).not.toHaveProperty("cloudShopTokenEncrypted");
+    expect(result).not.toHaveProperty("tradeTokenEncrypted");
+  });
+
+  it("grava o fuso horário no update e no create — ler de volta devolve-o", async () => {
+    (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mockResolvedValue(
+      {}
+    );
+
+    await upsertShopSettings(prisma, { timezone: "Atlantic/Azores" });
+
+    const args = (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mock
+      .calls[0][0];
+    expect(args.update.timezone).toBe("Atlantic/Azores");
+    expect(args.create.timezone).toBe("Atlantic/Azores");
+  });
+
+  it("timezone null limpa o fuso explícito (volta ao derivado do país)", async () => {
+    (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mockResolvedValue(
+      {}
+    );
+
+    await upsertShopSettings(prisma, { timezone: null });
+
+    const args = (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mock
+      .calls[0][0];
+    expect(args.update.timezone).toBeNull();
+    expect(args.create.timezone).toBeNull();
+  });
+
+  it("increments terms version and date when the legal text changes", async () => {
+    (
+      prisma.shopSettings.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      id: "default",
+      intakeTerms: "Termos antigos",
+      intakeTermsUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+      intakeTermsVersion: 3,
+    });
+    (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mockResolvedValue(
+      {}
+    );
+
+    await upsertShopSettings(prisma, { intakeTerms: "Termos novos" });
+
+    const update = (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mock
+      .calls[0][0].update;
+    expect(update.intakeTermsVersion).toBe(4);
+    expect(update.intakeTermsUpdatedAt).toBeInstanceOf(Date);
+  });
+
+  it("does not increment the version when unrelated settings change", async () => {
+    (
+      prisma.shopSettings.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      id: "default",
+      intakeTerms: "Termos antigos",
+      intakeTermsVersion: 3,
+    });
+    (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mockResolvedValue(
+      {}
+    );
+
+    await upsertShopSettings(prisma, { shopName: "Outra loja" });
+
+    const update = (prisma.shopSettings.upsert as ReturnType<typeof vi.fn>).mock
+      .calls[0][0].update;
+    expect(update).not.toHaveProperty("intakeTermsVersion");
+    expect(update).not.toHaveProperty("intakeTermsUpdatedAt");
   });
 
   it("uses defaults for create", async () => {
@@ -263,6 +344,240 @@ describe("updateNotificationTemplate", () => {
 
     expect(result).toHaveProperty("name", "Updated Name");
     expect(result).toHaveProperty("body", "Updated body");
+  });
+
+  it("rename migra entradas QUEUED quando o nome antigo não está aprovado", async () => {
+    (
+      prisma.notificationTemplate.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "WHATSAPP",
+      id: "template-1",
+      name: "job_ready",
+    });
+    (
+      prisma.notificationTemplate.update as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "WHATSAPP",
+      id: "template-1",
+      name: "job_ready_v2",
+    });
+    // Nome antigo ainda em revisão — sem aprovação Meta registada.
+    (
+      prisma.shopSettings.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      whatsappTemplatesJson: { job_ready: { status: "PENDING" } },
+    });
+    (
+      prisma.notificationOutbox.findMany as ReturnType<typeof vi.fn>
+    ).mockResolvedValue([
+      // vars → migra (o envio recomputa a ordem pelo corpo atual)
+      {
+        id: "o1",
+        templateParams: { params: ["Ana"], vars: { customer: "Ana" } },
+      },
+      // legado só-posicional → fica sob o nome antigo (Meta mantém)
+      { id: "o2", templateParams: ["Ana", "RPR-1"] },
+      // texto livre → migra — o nome tem de existir na Meta
+      { id: "o3", templateParams: null },
+    ]);
+
+    await updateNotificationTemplate(prisma, "template-1", {
+      body: "B",
+      channel: "WHATSAPP",
+      isDefault: true,
+      name: "job_ready_v2",
+    });
+
+    expect(prisma.notificationOutbox.findMany).toHaveBeenCalledWith({
+      select: { id: true, templateParams: true },
+      where: {
+        channel: "WHATSAPP",
+        status: "QUEUED",
+        templateName: "job_ready",
+      },
+    });
+    expect(prisma.notificationOutbox.update).toHaveBeenCalledTimes(2);
+    // Migradas com nextRetryAt/error limpos — um nome já aprovado não
+    // espera o ciclo de adiamento.
+    expect(prisma.notificationOutbox.update).toHaveBeenCalledWith({
+      data: {
+        error: null,
+        nextRetryAt: null,
+        templateName: "job_ready_v2",
+      },
+      where: { id: "o1" },
+    });
+    expect(prisma.notificationOutbox.update).toHaveBeenCalledWith({
+      data: {
+        error: null,
+        nextRetryAt: null,
+        templateName: "job_ready_v2",
+      },
+      where: { id: "o3" },
+    });
+  });
+
+  it("rename com nome antigo APPROVED não migra — a fila drena pela Meta", async () => {
+    (
+      prisma.notificationTemplate.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "WHATSAPP",
+      id: "template-1",
+      name: "job_ready",
+    });
+    (
+      prisma.notificationTemplate.update as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "WHATSAPP",
+      id: "template-1",
+      name: "job_ready_v2",
+    });
+    (
+      prisma.shopSettings.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      whatsappTemplatesJson: { job_ready: { status: "APPROVED" } },
+    });
+
+    await updateNotificationTemplate(prisma, "template-1", {
+      body: "B",
+      channel: "WHATSAPP",
+      isDefault: true,
+      name: "job_ready_v2",
+    });
+
+    expect(prisma.notificationOutbox.findMany).not.toHaveBeenCalled();
+    expect(prisma.notificationOutbox.update).not.toHaveBeenCalled();
+  });
+
+  it("rename para nome reservado (signature_link) é rejeitado", async () => {
+    (
+      prisma.notificationTemplate.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "WHATSAPP",
+      id: "template-1",
+      name: "job_ready",
+    });
+
+    await expect(
+      updateNotificationTemplate(prisma, "template-1", {
+        body: "B",
+        channel: "WHATSAPP",
+        isDefault: true,
+        name: "signature_link",
+      })
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(prisma.notificationTemplate.update).not.toHaveBeenCalled();
+  });
+
+  it("modelo signature_link edita o corpo sem mudar o nome", async () => {
+    (
+      prisma.notificationTemplate.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "WHATSAPP",
+      id: "template-sig",
+      name: "signature_link",
+    });
+    (
+      prisma.notificationTemplate.update as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      body: "novo texto {{signUrl}}",
+      channel: "WHATSAPP",
+      id: "template-sig",
+      name: "signature_link",
+    });
+
+    const result = await updateNotificationTemplate(prisma, "template-sig", {
+      body: "novo texto {{signUrl}}",
+      channel: "WHATSAPP",
+      isDefault: true,
+      name: "signature_link",
+    });
+
+    expect(result).toHaveProperty("body", "novo texto {{signUrl}}");
+  });
+
+  it("modelo signature_link sem {{signUrl}} no corpo é rejeitado", async () => {
+    (
+      prisma.notificationTemplate.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      body: "texto antigo {{signUrl}}",
+      channel: "WHATSAPP",
+      id: "template-sig",
+      name: "signature_link",
+    });
+
+    await expect(
+      updateNotificationTemplate(prisma, "template-sig", {
+        body: "novo texto sem a ligação",
+        channel: "WHATSAPP",
+        isDefault: true,
+        name: "signature_link",
+      })
+    ).rejects.toMatchObject({ code: "VALIDATION_ERROR" });
+    expect(prisma.notificationTemplate.update).not.toHaveBeenCalled();
+  });
+
+  it("confirmação IN_APP de signature_link não exige {{signUrl}}", async () => {
+    // O modelo IN_APP é a confirmação para o staff ("link enviado a…"),
+    // deliberadamente sem ligação — a variável só é obrigatória nos
+    // canais que entregam ao cliente.
+    (
+      prisma.notificationTemplate.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "IN_APP",
+      id: "template-sig-inapp",
+      name: "signature_link",
+    });
+    (
+      prisma.notificationTemplate.update as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      body: "Link enviado a {{customerName}}",
+      channel: "IN_APP",
+      id: "template-sig-inapp",
+      name: "signature_link",
+    });
+
+    const result = await updateNotificationTemplate(
+      prisma,
+      "template-sig-inapp",
+      {
+        body: "Link enviado a {{customerName}}",
+        channel: "IN_APP",
+        isDefault: false,
+        name: "signature_link",
+      }
+    );
+
+    expect(result).toHaveProperty("body", "Link enviado a {{customerName}}");
+  });
+
+  it("rename + mudança de canal não migra a fila WHATSAPP", async () => {
+    (
+      prisma.notificationTemplate.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "WHATSAPP",
+      id: "template-1",
+      name: "job_ready",
+    });
+    (
+      prisma.notificationTemplate.update as ReturnType<typeof vi.fn>
+    ).mockResolvedValue({
+      channel: "SMS",
+      id: "template-1",
+      name: "job_ready_sms",
+    });
+    (
+      prisma.shopSettings.findUnique as ReturnType<typeof vi.fn>
+    ).mockResolvedValue(null);
+
+    await updateNotificationTemplate(prisma, "template-1", {
+      body: "B",
+      channel: "SMS",
+      isDefault: true,
+      name: "job_ready_sms",
+    });
+
+    expect(prisma.notificationOutbox.findMany).not.toHaveBeenCalled();
   });
 });
 

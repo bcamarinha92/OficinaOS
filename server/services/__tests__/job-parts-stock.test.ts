@@ -17,15 +17,21 @@ function mockPrisma() {
       delete: vi.fn(),
     },
     partsCatalog: {
+      findUnique: vi.fn().mockResolvedValue({ code: "P-000001" }),
       update: vi.fn().mockResolvedValue({ stockQuantity: 8 }),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     stockMovement: {
       create: vi.fn().mockResolvedValue({}),
     },
+    tradeIn: {
+      findUnique: vi.fn().mockResolvedValue(null),
+      updateMany: vi.fn().mockResolvedValue({ count: 0 }),
+    },
     // RETURNING echoes the column as written: "stockQuantity", camelCase.
     // (An earlier snake_case mock hid the balanceAfter=0 bug.)
     $queryRaw: vi.fn().mockResolvedValue([{ stockQuantity: 8 }]),
+    $executeRaw: vi.fn().mockResolvedValue(1),
     $transaction: vi.fn(async (callback) => callback(mock)),
   };
   return mock as unknown as PrismaClient;
@@ -92,7 +98,9 @@ describe("stock atomicity", () => {
       "user-1"
     );
 
-    expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    const rawCalls = (prisma.$queryRaw as ReturnType<typeof vi.fn>).mock.calls;
+    expect(rawCalls).toHaveLength(1);
+    expect(rawCalls[0]?.[0]?.[0]).toContain('SELECT "id" FROM "jobs"');
     expect(prisma.stockMovement.create).not.toHaveBeenCalled();
   });
 

@@ -754,10 +754,14 @@ function ChatInterface({ agentEnabled = true }: ChatInterfaceProps) {
           error?: string;
           message?: string;
         };
+        // Backend errors arrive as i18n keys (e.g. a 402 carries
+        // "errors.cloud_module_required") — translate like the axios
+        // interceptor does, falling back to the raw string when it is
+        // not a key.
         if (body.message) {
-          errorMessage = body.message;
+          errorMessage = t(body.message, body.message);
         } else if (body.error) {
-          errorMessage = body.error;
+          errorMessage = t(body.error, body.error);
         }
       } catch {
         // use default error message
@@ -826,7 +830,9 @@ function ChatInterface({ agentEnabled = true }: ChatInterfaceProps) {
         setIsTyping(false);
         scrollToBottom();
         inputRef.current?.focus();
-        abortRef.current = null;
+        if (abortRef.current === controller) {
+          abortRef.current = null;
+        }
       }
     },
     [
@@ -861,6 +867,11 @@ function ChatInterface({ agentEnabled = true }: ChatInterfaceProps) {
       for (let i = index - 1; i >= 0; i--) {
         const candidate = messages[i];
         if (candidate?.role === "user") {
+          // Drop the failed assistant message and the user prompt it
+          // answered — sendMessage appends a fresh pair.
+          setMessages((prev) =>
+            prev.filter((m) => m.id !== messageId && m.id !== candidate.id)
+          );
           sendMessageRef.current(candidate.content);
           return;
         }
@@ -1104,7 +1115,7 @@ function ChatInterface({ agentEnabled = true }: ChatInterfaceProps) {
               <span>
                 {t("ai_agent_press")}{" "}
                 <span className="rounded bg-surface-container-high px-1.5 py-0.5 font-mono text-[10px]">
-                  {navigator.platform?.includes("Mac") ? "⌘" : "Ctrl"} + Enter
+                  Enter
                 </span>{" "}
                 {t("ai_agent_to_send")}
               </span>

@@ -1,4 +1,5 @@
 import type { Prisma, PrismaClient } from "@generated/client";
+import { AuditAction } from "@generated/client";
 import { AppError } from "@shared/errors/app-error.js";
 import type {
   CreatePartInput,
@@ -20,12 +21,48 @@ import {
   createStockMovement,
 } from "../repositories/stock-movement.repository.js";
 import {
+  assertPartCodeAvailable,
+  assertPartCodeEditable,
+  generateUniquePartCode,
+  normalizeItemCode,
+  retryGeneratedCodeCollision,
+} from "../utils/item-code.js";
+import {
   keysetOrderBy,
   requireKeysetCursor,
   withKeyset,
 } from "../utils/keyset.js";
+import { createAuditLog } from "./audit.service.js";
 import { markPricesDirty } from "./market-prices.service.js";
 import { markStoreDirty } from "./storefront.service.js";
+
+async function readLockedCost(
+  tx: Prisma.TransactionClient,
+  partId: string
+): Promise<number | null> {
+  const rows = await tx.$queryRaw<Array<{ costPrice: unknown }>>`
+    SELECT "costPrice" FROM "parts_catalog" WHERE "id" = ${partId} FOR UPDATE
+  `;
+  const value = rows[0]?.costPrice;
+  return value === null || value === undefined ? null : Number(value);
+}
+
+function costInputChanged(
+  lockedCost: number | null,
+  inputCost: number | null | undefined
+): boolean {
+  if (inputCost === undefined) {
+    return false;
+  }
+  if (inputCost === null) {
+    return lockedCost !== null;
+  }
+  return lockedCost !== inputCost;
+}
+
+function auditCostValues(cost: number | null | undefined): string {
+  return cost === null || cost === undefined ? "sem custo" : String(cost);
+}
 
 export async function list(prisma: PrismaClient, query: ListPartsQueryInput) {
   const { category, cursor, isActive, limit, needsRestock, search } = query;
@@ -96,7 +133,8 @@ export async function create(
     }
   }
   const initialStock = input.stockQuantity ?? 0;
-  const data = {
+  const buildData = (code: string) => ({
+    code,
     category: input.category,
     defaultPrice: input.defaultPrice,
     listedOnline: input.listedOnline ?? false,
@@ -107,12 +145,13 @@ export async function create(
     ...(input.supplierId
       ? { supplierRef: { connect: { id: input.supplierId } } }
       : {}),
-  };
+  });
   // The initial count used to be dropped (stock always started at 0). When
   // there is opening stock it is recorded as a PURCHASE so the movement
   // ledger and the physical count agree from day one.
-  const part =
-    initialStock > 0 && userId
+  const createWithCode = async (code: string) => {
+    const data = buildData(code);
+    return initialStock > 0 && userId
       ? await prisma.$transaction(async (tx) => {
           const created = await createPart(tx, data);
           await createStockMovement(tx, {
@@ -127,6 +166,17 @@ export async function create(
           return created;
         })
       : await createPart(prisma, data);
+  };
+  let part: Awaited<ReturnType<typeof createWithCode>>;
+  if (input.code) {
+    const code = normalizeItemCode(input.code);
+    await assertPartCodeAvailable(prisma, code);
+    part = await createWithCode(code);
+  } else {
+    part = await retryGeneratedCodeCollision(async () =>
+      createWithCode(await generateUniquePartCode(prisma))
+    );
+  }
   if (part.listedOnline) {
     await markStoreDirty(prisma).catch(() => null);
   }
@@ -154,6 +204,15 @@ export async function update(
     }
   }
 
+  const normalizedInput =
+    input.code === undefined
+      ? input
+      : { ...input, code: normalizeItemCode(input.code) };
+  if (normalizedInput.code && normalizedInput.code !== part.code) {
+    await assertPartCodeEditable(prisma, id);
+    await assertPartCodeAvailable(prisma, normalizedInput.code, id);
+  }
+
   const stockDelta =
     input.stockQuantity === undefined
       ? 0
@@ -165,7 +224,24 @@ export async function update(
   };
 
   if (stockDelta === 0) {
-    const updated = await updatePart(prisma, id, input);
+    const updated =
+      input.costPrice === undefined
+        ? await updatePart(prisma, id, normalizedInput)
+        : await prisma.$transaction(async (tx) => {
+            const lockedCost = await readLockedCost(tx, id);
+            const row = await updatePart(tx, id, normalizedInput);
+            if (costInputChanged(lockedCost, input.costPrice)) {
+              await createAuditLog(tx, {
+                action: AuditAction.COST_UPDATED,
+                fromValue: auditCostValues(lockedCost),
+                jobId: null,
+                metadata: { partId: id, partName: part.name },
+                toValue: auditCostValues(input.costPrice),
+                userId,
+              });
+            }
+            return row;
+          });
     await markDirty(part.listedOnline, updated.listedOnline);
     await markPricesDirty(prisma).catch(() => null);
     return updated;
@@ -176,8 +252,10 @@ export async function update(
   // sync. The increment is applied atomically inside the transaction — a
   // concurrent POS sale between the read above and this write must not be
   // overwritten by an absolute value.
-  const { stockQuantity: _target, ...rest } = input;
+  const { stockQuantity: _target, ...rest } = normalizedInput;
   const updated = await prisma.$transaction(async (tx) => {
+    const lockedCost =
+      input.costPrice === undefined ? null : await readLockedCost(tx, id);
     const part2 = await updatePart(tx, id, {
       ...rest,
       stockQuantity: { increment: stockDelta },
@@ -189,6 +267,16 @@ export async function update(
       quantity: stockDelta,
       type: "ADJUSTMENT",
     });
+    if (costInputChanged(lockedCost, input.costPrice)) {
+      await createAuditLog(tx, {
+        action: AuditAction.COST_UPDATED,
+        fromValue: auditCostValues(lockedCost),
+        jobId: null,
+        metadata: { partId: id, partName: part.name },
+        toValue: auditCostValues(input.costPrice),
+        userId,
+      });
+    }
     return part2;
   });
   // Stock de um artigo listado afeta o "em stock" da montra pública.
@@ -217,14 +305,22 @@ export async function toggleActive(
 
 export async function remove(prisma: PrismaClient, id: string) {
   return await prisma.$transaction(async (tx) => {
-    const part = await findPartUnique(tx, id);
+    // Stock writers update the same catalog row and keep its write lock until
+    // commit. Locking the row before counting ledger rows serializes this
+    // delete with them; otherwise a movement committed between the check and
+    // the delete would be detached by the SetNull FK introduced for import undo.
+    const locked = await tx.$queryRaw<
+      Array<{ id: string; listedOnline: boolean }>
+    >`
+      SELECT "id", "listedOnline" FROM "parts_catalog"
+      WHERE "id" = ${id}
+      FOR UPDATE
+    `;
+    const part = locked[0];
     if (!part) {
       return null;
     }
 
-    // StockMovement.part is onDelete: Restrict — a part that ever moved
-    // stock can't be deleted either, so check both references up front
-    // instead of letting Postgres throw P2003.
     const [refCount, movementCount] = await Promise.all([
       countJobPartsByPartId(tx, id),
       countStockMovements(tx, { partId: id }),
@@ -240,4 +336,30 @@ export async function remove(prisma: PrismaClient, id: string) {
     await markPricesDirty(tx).catch(() => null);
     return deleted;
   });
+}
+
+/** Valor do stock ao custo médio conhecido, com cobertura de custo. */
+export async function stockValuation(prisma: PrismaClient) {
+  const rows = await prisma.$queryRaw<
+    Array<{
+      known: number | string;
+      total: number | string;
+      value: number | string;
+    }>
+  >`
+    SELECT
+      COALESCE(SUM("stockQuantity" * "costPrice"), 0)::text AS value,
+      COUNT(*) FILTER (WHERE "stockQuantity" > 0)::int AS total,
+      COUNT(*) FILTER (WHERE "stockQuantity" > 0 AND "costPrice" IS NOT NULL)::int AS known
+    FROM "parts_catalog"
+    WHERE "isActive" = true
+  `;
+  const row = rows[0];
+  return {
+    coverage: {
+      known: Number(row?.known ?? 0),
+      total: Number(row?.total ?? 0),
+    },
+    value: Number(row?.value ?? 0),
+  };
 }

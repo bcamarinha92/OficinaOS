@@ -8,6 +8,7 @@ import {
   parsePtNumber,
   readTableFile,
   remapChunkErrors,
+  suggestColumnMapping,
   xlsxUncompressedSize,
 } from "../import-table";
 
@@ -80,6 +81,47 @@ describe("parsePtNumber — Portuguese format", () => {
   });
 });
 
+describe("suggestColumnMapping", () => {
+  const column = (label: string, sourceIndex: number) => ({
+    key: label.trim().toLowerCase().replace(/\s+/g, "_"),
+    label,
+    sourceIndex,
+  });
+
+  it("keeps established columns ahead of template fallback aliases", () => {
+    const mapping = suggestColumnMapping("parts", [
+      column("Stock mínimo", 0),
+      column("Reorder level", 1),
+    ]);
+    expect(mapping.reorderLevel).toBe("reorder_level");
+  });
+
+  it("uses a template fallback alias when no established column matches", () => {
+    const mapping = suggestColumnMapping("parts", [
+      column("Stock mínimo", 0),
+      column("Nome", 1),
+    ]);
+    expect(mapping).toMatchObject({
+      name: "nome",
+      reorderLevel: "stock_mínimo",
+    });
+  });
+
+  it("does not auto-map vendor-specific catalogue columns", () => {
+    const mapping = suggestColumnMapping("parts", [
+      column("Reference", 0),
+      column("Designação", 1),
+      column("PVP", 2),
+    ]);
+    expect(mapping.externalRef).toBeUndefined();
+    expect(mapping.name).toBeUndefined();
+    expect(mapping.price).toBeUndefined();
+    expect(
+      suggestColumnMapping("parts", [column("External ref", 0)]).externalRef
+    ).toBe("external_ref");
+  });
+});
+
 describe("mapRows", () => {
   it("maps PT headers and converts numbers", () => {
     const out = mapRows("parts", [
@@ -97,6 +139,81 @@ describe("mapRows", () => {
     const out = mapRows("parts", [{ nome: "X", preço: "" }]);
     expect("price" in (out[0] ?? {})).toBe(false);
   });
+
+  it("maps customer NIF aliases in repair files", () => {
+    const out = mapRows("jobs-open", [
+      {
+        nome_cliente: "A",
+        telefone: "912345678",
+        nif_cliente: "123456789",
+        modelo: "X",
+        problema: "P",
+        estado: "INTAKE",
+      },
+    ]);
+    expect(out[0]?.customerTaxId).toBe("123456789");
+  });
+
+  it("maps customer headers in PT, ES and EN", () => {
+    expect(
+      mapRows("customers", [
+        { nome: "A", telefone: "1", nif: "2", morada: "x", notas: "n" },
+      ])[0]
+    ).toMatchObject({
+      address: "x",
+      name: "A",
+      notes: "n",
+      phone: "1",
+      taxId: "2",
+    });
+    expect(
+      mapRows("customers", [
+        {
+          nombre: "B",
+          teléfono: "3",
+          correo: "b@example.com",
+          dirección: "y",
+        },
+      ])[0]
+    ).toMatchObject({
+      address: "y",
+      email: "b@example.com",
+      name: "B",
+      phone: "3",
+    });
+    expect(
+      mapRows("customers", [
+        { name: "C", phone: "4", email: "c@example.com", tax_id: "5" },
+      ])[0]
+    ).toMatchObject({
+      email: "c@example.com",
+      name: "C",
+      phone: "4",
+      taxId: "5",
+    });
+  });
+
+  it("maps open and historical repair headers with Spanish aliases", () => {
+    const row = {
+      estado: "IN_REPAIR",
+      fecha_entrada: "01/12/2025",
+      modelo: "X",
+      nombre_cliente: "A",
+      problema: "Pantalla rota",
+      teléfono: "612345678",
+    };
+    expect(mapRows("jobs-open", [row])[0]).toMatchObject({
+      createdAt: "01/12/2025",
+      customerName: "A",
+      customerPhone: "612345678",
+      deviceModel: "X",
+      problem: "Pantalla rota",
+      status: "IN_REPAIR",
+    });
+    expect(mapRows("jobs-history", [row])[0]).toMatchObject({
+      status: "IN_REPAIR",
+    });
+  });
 });
 
 describe("readTableFile", () => {
@@ -106,6 +223,34 @@ describe("readTableFile", () => {
   it("reads a UTF-8 CSV", async () => {
     const { rows } = await readTableFile(csvFile("nome;preço\nX;1,5"));
     expect(rows).toEqual([{ nome: "X", preço: "1,5" }]);
+  });
+
+  it("keeps the original source index when headers are empty", async () => {
+    const { rows } = await readTableFile(
+      csvFile("name;;price;stock\nBattery;999;12;5")
+    );
+    expect(rows).toEqual([{ name: "Battery", price: "12", stock: "5" }]);
+  });
+
+  it("keeps duplicate generated column keys globally unique", async () => {
+    const { columns, rows } = await readTableFile(
+      csvFile("name;name;name__2\nA;B;C")
+    );
+    expect(columns.map((column) => column.key)).toEqual([
+      "name",
+      "name__3",
+      "name__2",
+    ]);
+    expect(rows).toEqual([{ name: "A", name__2: "C", name__3: "B" }]);
+  });
+
+  it("keeps physical line numbers after a quoted multiline cell", async () => {
+    const table = await readTableFile(csvFile('nome;notas\nA;"x\ny"\nB;z\n'));
+    expect(table.rows).toEqual([
+      { nome: "A", notas: "x\ny" },
+      { nome: "B", notas: "z" },
+    ]);
+    expect(table.lines).toEqual([2, 4]);
   });
 
   it("falls back to Windows-1252 when UTF-8 fails", async () => {
@@ -160,6 +305,24 @@ describe("readTableFile", () => {
       new File([new Uint8Array(buf)], "t.xlsx")
     );
     expect(rows).toEqual([{ nome: "Bateria", preço: "12.5" }]);
+  });
+
+  it("serializes Excel date cells as ISO values", async () => {
+    const { default: writeXlsxFile } = await import("write-excel-file/node");
+    const buf = await writeXlsxFile([
+      [{ value: "data_entrada", type: String }],
+      [
+        {
+          format: "yyyy-mm-dd hh:mm",
+          value: new Date("2025-12-01T10:30:00Z"),
+          type: Date,
+        },
+      ],
+    ]).toBuffer();
+    const { rows } = await readTableFile(
+      new File([new Uint8Array(buf)], "t.xlsx")
+    );
+    expect(rows[0]?.data_entrada).toBe("2025-12-01T10:30:00.000Z");
   });
 
   it("tracks the physical file line of each row across blank lines", async () => {

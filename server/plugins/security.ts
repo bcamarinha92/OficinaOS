@@ -28,6 +28,7 @@ import {
   CappedBackoffStore,
   isRateLimitExempt,
 } from "../lib/rate-limit.js";
+import { isUniqueViolation } from "../utils/prisma-errors.js";
 
 const HTTP_SCHEME_REPLACE = /^http/;
 
@@ -94,6 +95,34 @@ export function parseOriginList(raw: string | null | undefined): string[] {
 }
 
 const EMBED_ORIGINS_TTL_MS = 60_000;
+const COOKIE_SECURE_RE = /;\s*secure\s*(?:;|$)/i;
+const COOKIE_SAMESITE_LAX_STRICT_TEST_RE =
+  /;\s*samesite=(lax|strict)\s*(?:;|$)/i;
+const COOKIE_SAMESITE_LAX_STRICT_REPLACE_RE =
+  /;\s*samesite=(lax|strict)\s*(?=;|$)/i;
+const COOKIE_SAMESITE_ANY_RE = /;\s*samesite=/i;
+
+/** True only for a request that entered through the LAN HTTPS listener (or
+ * a real TLS socket), independent of the public APP_URL scheme. */
+export function requestArrivedOverHttps(request: FastifyRequest): boolean {
+  return Boolean((request.raw.socket as { encrypted?: boolean }).encrypted);
+}
+
+/** Cookies set while answering HTTPS must not depend on APP_URL being HTTPS:
+ * a LAN install can keep APP_URL HTTP for the permanent fallback and still
+ * answer TLS on 4443. Rewrites only the response currently leaving by TLS. */
+export function secureCookieForHttps(cookieValue: string): string {
+  let out = cookieValue;
+  if (!COOKIE_SECURE_RE.test(out)) {
+    out += "; Secure";
+  }
+  if (COOKIE_SAMESITE_LAX_STRICT_TEST_RE.test(out)) {
+    out = out.replace(COOKIE_SAMESITE_LAX_STRICT_REPLACE_RE, "; SameSite=None");
+  } else if (!COOKIE_SAMESITE_ANY_RE.test(out)) {
+    out += "; SameSite=None";
+  }
+  return out;
+}
 
 // An origin is only advertised in connect-src to clients that arrived on it.
 // This keeps the CSP from leaking other trusted origins (e.g. the LAN
@@ -112,6 +141,68 @@ export function originMatchesRequestHost(
   } catch {
     return false;
   }
+}
+
+/** Error handler global de segurança, exportado para testes usarem o
+ *  contrato real em vez de o duplicarem. */
+export function createSecurityErrorHandler(isProd: boolean) {
+  return (
+    error: FastifyError | Error,
+    _request: FastifyRequest,
+    reply: FastifyReply
+  ) => {
+    if (isAppError(error)) {
+      const payload: Record<string, unknown> = {
+        code: error.code,
+        message: error.message,
+      };
+      if (error.details !== undefined) {
+        payload.details = error.details;
+      }
+      reply.status(error.status).send(payload);
+      return;
+    }
+
+    // Prisma constraint violations surface as localized conflicts instead
+    // of a generic 500 — P2002 unique, P2003 foreign-key restrict.
+    const prismaCode = (error as { code?: string }).code;
+    if (isUniqueViolation(error) || prismaCode === "P2003") {
+      reply.status(409).send({
+        code: "CONFLICT",
+        message: "errors.conflict",
+      });
+      return;
+    }
+
+    const fastifyErr = error as FastifyError;
+    if (fastifyErr.validation) {
+      reply.status(fastifyErr.statusCode ?? 400).send({
+        code: "VALIDATION_ERROR",
+        message: "errors.validation_error",
+      });
+      return;
+    }
+
+    const statusCode = fastifyErr.statusCode ?? 500;
+    const isServerError = statusCode >= 500;
+
+    if (isServerError) {
+      _request.log.error({ err: error }, "Unhandled server error");
+    }
+
+    const payload: Record<string, unknown> = {
+      code: "INTERNAL_ERROR",
+      message: isProd
+        ? "An unexpected error occurred"
+        : (error.message ?? "Unknown error"),
+    };
+
+    if (!isProd) {
+      payload.stack = error.stack;
+    }
+
+    reply.status(statusCode).send(payload);
+  };
 }
 
 const securityPlugin: FastifyPluginAsync = async (app: FastifyInstance) => {
@@ -160,6 +251,7 @@ const securityPlugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.addHook("onRequest", async (request, reply) => {
     const nonce = generateNonce();
     request.cspNonce = nonce;
+    const isHttpsRequest = IS_HTTPS || requestArrivedOverHttps(request);
 
     // /embed/* pages exist to be iframed on the shop's own website — they get
     // a configurable frame-ancestors. Everything else stays clickjacking-proof.
@@ -202,7 +294,7 @@ const securityPlugin: FastifyPluginAsync = async (app: FastifyInstance) => {
         `object-src 'none'`,
         `base-uri 'self'`,
         `form-action 'self'`,
-        ...(IS_HTTPS ? ["upgrade-insecure-requests"] : []),
+        ...(isHttpsRequest ? ["upgrade-insecure-requests"] : []),
       ].join(";")
     );
   });
@@ -212,6 +304,17 @@ const securityPlugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   app.addHook("onSend", (request, reply, _payload, done) => {
     if (isEmbedPath((request.raw.url ?? "").split("?", 1)[0])) {
       reply.removeHeader("x-frame-options");
+    }
+    if (requestArrivedOverHttps(request)) {
+      const setCookie = reply.getHeader("set-cookie");
+      if (typeof setCookie === "string") {
+        reply.header("set-cookie", secureCookieForHttps(setCookie));
+      } else if (Array.isArray(setCookie)) {
+        reply.header(
+          "set-cookie",
+          setCookie.map((value) => secureCookieForHttps(String(value)))
+        );
+      }
     }
     done();
   });
@@ -393,59 +496,7 @@ const securityPlugin: FastifyPluginAsync = async (app: FastifyInstance) => {
   });
 
   // ── Layer 7: Global Error Handler ──────────────────────────────────────
-  app.setErrorHandler((error: FastifyError | Error, _request, reply) => {
-    if (isAppError(error)) {
-      const payload: Record<string, unknown> = {
-        code: error.code,
-        message: error.message,
-      };
-      if (error.details !== undefined) {
-        payload.details = error.details;
-      }
-      reply.status(error.status).send(payload);
-      return;
-    }
-
-    // Prisma constraint violations surface as localized conflicts instead
-    // of a generic 500 — P2002 unique, P2003 foreign-key restrict.
-    const prismaCode = (error as { code?: string }).code;
-    if (prismaCode === "P2002" || prismaCode === "P2003") {
-      reply.status(409).send({
-        code: "CONFLICT",
-        message: "errors.conflict",
-      });
-      return;
-    }
-
-    const fastifyErr = error as FastifyError;
-    if (fastifyErr.validation) {
-      reply.status(fastifyErr.statusCode ?? 400).send({
-        code: "VALIDATION_ERROR",
-        message: "errors.validation_error",
-      });
-      return;
-    }
-
-    const statusCode = fastifyErr.statusCode ?? 500;
-    const isServerError = statusCode >= 500;
-
-    if (isServerError) {
-      _request.log.error({ err: error }, "Unhandled server error");
-    }
-
-    const payload: Record<string, unknown> = {
-      code: "INTERNAL_ERROR",
-      message: IS_PROD
-        ? "An unexpected error occurred"
-        : (error.message ?? "Unknown error"),
-    };
-
-    if (!IS_PROD) {
-      payload.stack = error.stack;
-    }
-
-    reply.status(statusCode).send(payload);
-  });
+  app.setErrorHandler(createSecurityErrorHandler(IS_PROD));
 
   // ── Layer 8: Audit Logging (fire-and-forget off the hot path) ──────────
   app.addHook("onResponse", (request, reply, done) => {

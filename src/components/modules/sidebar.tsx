@@ -5,9 +5,13 @@ import { NavLink } from "react-router";
 import { Icon } from "@/components/ui/icon";
 import { Wordmark } from "@/components/ui/wordmark";
 import { can, useCan } from "@/hooks/use-can";
-import { NAV_ITEMS } from "@/lib/navigation";
+import { NAV_ITEMS, resolvePontoNavItems } from "@/lib/navigation";
+import { navItemVisibleInPontoOnly } from "@/lib/ponto-only";
 import { getInitials } from "@/lib/utils";
+import { useAiInboxStore } from "@/stores/ai-inbox";
 import { useAuthStore } from "@/stores/auth";
+import { usePontoStore } from "@/stores/ponto";
+import { useShopModeStore } from "@/stores/shop-mode";
 import { useUiStore } from "@/stores/ui";
 
 const NAV_GROUPS: { labelKey: string; paths: string[] }[] = [
@@ -25,6 +29,7 @@ const NAV_GROUPS: { labelKey: string; paths: string[] }[] = [
       "/suppliers",
       "/rmas",
       "/purchase-orders",
+      "/loaners",
     ],
   },
   {
@@ -77,9 +82,53 @@ export default function Sidebar() {
   const { t } = useTranslation();
   const role = useAuthStore((s) => s.role);
   const userName = useAuthStore((s) => s.user?.name || s.user?.username || "");
+  // "ai-inbox" é um entitlement Cloud, não só uma permissão — a entrada
+  // só aparece quando o módulo está ativo (§G, UI invisível sem ele).
+  const aiInboxEnabled = useAiInboxStore((s) => s.enabled);
+  const fetchAiInbox = useAiInboxStore((s) => s.fetchStatus);
+  useEffect(() => {
+    if (aiInboxEnabled === null) {
+      fetchAiInbox().catch(() => undefined);
+    }
+  }, [aiInboxEnabled, fetchAiInbox]);
+  // "ponto" é um entitlement Cloud — com o módulo inativo a entrada só
+  // sobrevive como "Registos de ponto (ACT)" quando há registos guardados
+  // (acesso legal de 5 anos à exportação); ver resolvePontoNavItems.
+  const pontoEnabled = usePontoStore((s) => s.enabled);
+  const pontoHasRecords = usePontoStore((s) => s.hasRecords);
+  const pontoCleanup = usePontoStore((s) => s.photoCleanupWarnings);
+  const fetchPonto = usePontoStore((s) => s.fetchStatus);
+  useEffect(() => {
+    if (pontoEnabled === null) {
+      fetchPonto().catch(() => undefined);
+    }
+  }, [pontoEnabled, fetchPonto]);
+  const isPontoOnly = useShopModeStore((s) => s.shopMode === "ponto_only");
   const navItems = useMemo(
-    () => NAV_ITEMS.filter((item) => can(role, item.perm)),
-    [role]
+    () =>
+      resolvePontoNavItems(
+        NAV_ITEMS.filter(
+          (item) =>
+            can(role, item.perm) &&
+            (item.to !== "/inbox" || aiInboxEnabled) &&
+            navItemVisibleInPontoOnly(
+              item,
+              isPontoOnly,
+              can(role, { reports: ["viewShop"] })
+            )
+        ),
+        pontoEnabled,
+        pontoHasRecords,
+        pontoCleanup.length > 0
+      ),
+    [
+      role,
+      aiInboxEnabled,
+      pontoEnabled,
+      pontoHasRecords,
+      pontoCleanup,
+      isPontoOnly,
+    ]
   );
   const navGroups = useMemo(() => {
     const groupedPaths = new Set(NAV_GROUPS.flatMap((group) => group.paths));
@@ -155,15 +204,17 @@ export default function Sidebar() {
       </div>
 
       <div className="mt-3 shrink-0 space-y-3 border-outline-variant/60 border-t pt-3">
-        <button
-          className={`flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 font-bold text-on-primary transition-all duration-200 active:scale-[0.98] ${canCreateJob ? "" : "cursor-not-allowed opacity-50"}`}
-          disabled={!canCreateJob}
-          onClick={() => openIntakeModal()}
-          type="button"
-        >
-          <Icon name="add_circle" size="lg" />
-          <span>{t("new_checkin")}</span>
-        </button>
+        {!isPontoOnly && (
+          <button
+            className={`flex w-full items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 font-bold text-on-primary transition-all duration-200 active:scale-[0.98] ${canCreateJob ? "" : "cursor-not-allowed opacity-50"}`}
+            disabled={!canCreateJob}
+            onClick={() => openIntakeModal()}
+            type="button"
+          >
+            <Icon name="add_circle" size="lg" />
+            <span>{t("new_checkin")}</span>
+          </button>
+        )}
 
         <div className="flex items-center gap-1">
           <NavLink

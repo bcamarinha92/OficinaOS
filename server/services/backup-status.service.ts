@@ -31,17 +31,22 @@ export interface BackupStatus {
 
 /**
  * Reads the backup sidecar status. In Docker mode the db-backup
- * container's heartbeat and dump volumes are mounted on the app at
- * UPLOAD_DIR/backups-status and UPLOAD_DIR/backups (see
- * docker-compose*.yml); in portable mode BACKUP.ps1 writes the same
- * layout under app\uploads\. Missing files degrade gracefully to
- * nulls so the UI can show "backups not configured" instead of
- * erroring.
+ * container's heartbeat and dump volumes are mounted on the app outside
+ * UPLOAD_DIR (BACKUP_HEARTBEAT_DIR / BACKUP_DIR, see docker-compose*.yml);
+ * the Windows scripts write UPLOAD_DIR/backups-status and
+ * UPLOAD_DIR/backups, which uploads-static never serves. Missing files
+ * degrade gracefully to nulls so the UI can show "backups not
+ * configured" instead of erroring.
  */
 export async function getBackupStatus(): Promise<BackupStatus> {
-  const uploadDir = path.resolve(loadEnv().UPLOAD_DIR);
-  const heartbeatDir = path.join(uploadDir, "backups-status");
-  const dumpDir = path.join(uploadDir, "backups");
+  const env = loadEnv();
+  const uploadDir = path.resolve(env.UPLOAD_DIR);
+  const heartbeatDir = path.resolve(
+    env.BACKUP_HEARTBEAT_DIR ?? path.join(uploadDir, "backups-status")
+  );
+  const dumpDir = path.resolve(
+    env.BACKUP_DIR ?? path.join(uploadDir, "backups")
+  );
   const heartbeatFile = path.join(heartbeatDir, "last-backup.txt");
   const remoteCopyFile = path.join(heartbeatDir, "last-remote-copy.txt");
   const restoreCheckFile = path.join(heartbeatDir, "last-restore-check.txt");
@@ -49,6 +54,7 @@ export async function getBackupStatus(): Promise<BackupStatus> {
     heartbeatDir,
     "last-restore-check-attempt.txt"
   );
+  const encryptedCopyFile = path.join(heartbeatDir, "last-encrypted-copy.txt");
 
   const readText = (file: string) =>
     fs.readFile(file, "utf8").then(
@@ -56,27 +62,36 @@ export async function getBackupStatus(): Promise<BackupStatus> {
       () => null
     );
 
-  const [heartbeat, dumpCount, remoteCopy, restoreCheck, restoreCheckAttempt] =
-    await Promise.all([
-      readText(heartbeatFile),
-      fs.readdir(dumpDir).then(
-        (files) =>
-          files.filter(
-            (f) => f.startsWith("oficinaos-") && f.endsWith(".sql.gz")
-          ).length,
-        () => 0
-      ),
-      readText(remoteCopyFile),
-      readText(restoreCheckFile),
-      readText(restoreCheckAttemptFile),
-    ]);
+  const [
+    heartbeat,
+    backupFiles,
+    remoteCopy,
+    restoreCheck,
+    restoreCheckAttempt,
+    encryptedCopy,
+  ] = await Promise.all([
+    readText(heartbeatFile),
+    fs.readdir(dumpDir).then(
+      (files) =>
+        files.filter(
+          (f) =>
+            f.startsWith("oficinaos-") &&
+            (f.endsWith(".sql.gz") || f.endsWith(".dump.age"))
+        ),
+      () => [] as string[]
+    ),
+    readText(remoteCopyFile),
+    readText(restoreCheckFile),
+    readText(restoreCheckAttemptFile),
+    readText(encryptedCopyFile),
+  ]);
 
   if (!heartbeat) {
     return {
       lastBackupAt: null,
       hoursAgo: null,
       stale: true,
-      dumpCount,
+      dumpCount: backupFiles.length,
       remoteConfigured: false,
       remote: emptyRemote(),
     };
@@ -91,8 +106,13 @@ export async function getBackupStatus(): Promise<BackupStatus> {
     lastBackupAt: valid ? last.toISOString() : null,
     hoursAgo: valid ? hoursAgo : null,
     stale: !valid || hoursAgo > 26,
-    dumpCount,
-    ...remoteStatus(remoteCopy, restoreCheck, restoreCheckAttempt),
+    dumpCount: backupFiles.length,
+    ...remoteStatus(
+      remoteCopy,
+      restoreCheck,
+      restoreCheckAttempt,
+      encryptedCopy !== null
+    ),
   };
 }
 
@@ -115,7 +135,8 @@ function emptyRemote(): RemoteBackupStatus {
 function remoteStatus(
   remoteCopy: string | null,
   restoreCheck: string | null,
-  restoreCheckAttempt: string | null
+  restoreCheckAttempt: string | null,
+  encryptedBackups = false
 ): { remoteConfigured: boolean; remote: RemoteBackupStatus } {
   const remoteConfigured = Boolean(
     remoteCopy || restoreCheck || restoreCheckAttempt
@@ -139,8 +160,11 @@ function remoteStatus(
       remoteCopyStale: copy === null || copy.hours > 26,
       lastRestoreCheckAt: check?.iso ?? null,
       restoreCheckDaysAgo: daysAgo,
-      // 7-day cadence + 1 day of grace before the UI complains.
-      restoreCheckStale: check === null || (daysAgo !== null && daysAgo > 8),
+      // Legado semanal: 7+1 dias. Ponto cifrado: verificação mensal + 1 dia
+      // de graça. O formato presente no volume é o sinal disponível na app.
+      restoreCheckStale:
+        check === null ||
+        (daysAgo !== null && daysAgo > (encryptedBackups ? 32 : 8)),
     },
   };
 }

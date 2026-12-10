@@ -3,6 +3,7 @@ import type { RepairCatalog } from "@shared/types";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
+import { Can } from "@/components/modules/can";
 import type { RepairFormData } from "@/components/modules/repairs/add-repair-modal";
 import AddRepairModal from "@/components/modules/repairs/add-repair-modal";
 import CategoryHealth from "@/components/modules/repairs/category-health";
@@ -14,19 +15,15 @@ import type { RepairItem } from "@/components/modules/repairs/repair-table";
 import RepairTable from "@/components/modules/repairs/repair-table";
 import { Button } from "@/components/ui/button";
 import { useFormatCurrency } from "@/hooks/use-format-currency";
-import {
-  REPAIR_CATEGORY_ICONS,
-  REPAIR_CATEGORY_PREFIXES,
-} from "@/lib/category-display";
+import { REPAIR_CATEGORY_ICONS } from "@/lib/category-display";
 import { useRepairCatalogStore } from "@/stores/repair-catalog";
 
 function toRepairItem(r: RepairCatalog): RepairItem {
   const cat = r.category as RepairCategoryType;
   const display = REPAIR_CATEGORY_ICONS[cat];
-  const prefix = REPAIR_CATEGORY_PREFIXES[cat];
   return {
     id: r.id,
-    code: `REP-${prefix}-${r.id.slice(-3).toUpperCase()}`,
+    code: r.code,
     name: r.name,
     category: cat,
     basePrice:
@@ -183,9 +180,10 @@ export default function RepairsPage() {
 
   const handleAddRepair = async (data: RepairFormData) => {
     await createRepair({
+      code: data.code.trim() || undefined,
       name: data.name,
       category: data.category,
-      defaultPrice: Number(data.basePrice),
+      defaultPrice: Number.parseFloat(data.basePrice.replace(",", ".")),
     });
   };
 
@@ -202,9 +200,10 @@ export default function RepairsPage() {
     }
     try {
       await updateRepair(editingRepair.id, {
+        code: data.code.trim() || undefined,
         name: data.name,
         category: data.category,
-        defaultPrice: Number(data.basePrice),
+        defaultPrice: Number.parseFloat(data.basePrice.replace(",", ".")),
       });
       setEditingRepair(null);
       showToast(t("repair_updated_successfully"));
@@ -324,15 +323,17 @@ export default function RepairsPage() {
             </div>
           </div>
         </div>
-        <Button
-          icon="add"
-          onClick={() => setShowAddModal(true)}
-          size="md"
-          type="button"
-          variant="primary-gradient"
-        >
-          {t("add_service")}
-        </Button>
+        <Can perm={{ repairs: ["manageCatalog"] }}>
+          <Button
+            icon="add"
+            onClick={() => setShowAddModal(true)}
+            size="md"
+            type="button"
+            variant="primary-gradient"
+          >
+            {t("add_service")}
+          </Button>
+        </Can>
       </div>
 
       {error && (

@@ -1,12 +1,14 @@
 import type { PartCategoryType } from "@shared/constants";
 import { PartCategory } from "@shared/constants";
 import type { PartsCatalog } from "@shared/types";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
+import { Can } from "@/components/modules/can";
 import AddPartModal, {
   type AddPartSubmitData,
 } from "@/components/modules/parts/add-part-modal";
+import InventoryAtDialog from "@/components/modules/parts/inventory-at-dialog";
 import RecordPurchaseDialog from "@/components/modules/parts/record-purchase-dialog";
 import RestockForecastDialog from "@/components/modules/parts/restock-forecast-dialog";
 import StockMovementsDialog from "@/components/modules/parts/stock-movements-dialog";
@@ -16,10 +18,11 @@ import { LowStockBadge } from "@/components/ui/low-stock-badge";
 import { useCan } from "@/hooks/use-can";
 import { useDebounce } from "@/hooks/use-debounce";
 import { useFormatCurrency } from "@/hooks/use-format-currency";
+import api from "@/lib/api";
 import { PART_CATEGORY_TONES } from "@/lib/category-display";
 import { usePartsCatalogStore } from "@/stores/parts-catalog";
 
-type SortField = "name" | "category" | "defaultPrice" | "supplier";
+type SortField = "name" | "category" | "costPrice" | "supplier";
 
 const CATEGORIES: (PartCategoryType | "ALL")[] = [
   "ALL",
@@ -167,7 +170,7 @@ function DesktopPartRow({
         <div className="flex flex-col">
           <span className={nameCls}>{part.name}</span>
           <span className="font-mono text-on-surface-variant text-xs">
-            {part.id.slice(0, 8)}
+            {part.code}
           </span>
         </div>
       </td>
@@ -196,7 +199,9 @@ function DesktopPartRow({
       {showCost && (
         <td className="px-5 py-4">
           <span className="font-mono font-semibold text-sm">
-            {fmt(Number(part.defaultPrice))}
+            {part.costPrice === null || part.costPrice === undefined
+              ? "\u2014"
+              : fmt(Number(part.costPrice))}
           </span>
         </td>
       )}
@@ -258,39 +263,43 @@ function DesktopPartRow({
             >
               <Icon name="history" size="sm" />
             </button>
-            <button
-              aria-label={t("parts_record_purchase")}
-              className="flex h-11 w-11 items-center justify-center rounded-xl text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-primary"
-              onClick={() => onShowPurchase(part)}
-              type="button"
-            >
-              <Icon name="shopping_cart" size="sm" />
-            </button>
-            <button
-              aria-label={t("edit_part")}
-              className="flex h-11 w-11 items-center justify-center rounded-xl text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-primary"
-              onClick={() => onEdit(part)}
-              type="button"
-            >
-              <Icon name="edit" size="sm" />
-            </button>
-            <button
-              aria-label={isActive ? t("deactivate_part") : t("activate_part")}
-              className={`flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${toggleBtnCls}`}
-              disabled={togglingId === part.id}
-              onClick={() => onShowConfirm(part.id)}
-              type="button"
-            >
-              <Icon name={isActive ? "toggle_on" : "toggle_off"} size="sm" />
-            </button>
-            <button
-              aria-label={t("delete_part")}
-              className="flex h-11 w-11 items-center justify-center rounded-xl text-on-surface-variant transition-colors hover:bg-error-container hover:text-on-error-container"
-              onClick={() => onShowDelete(part.id)}
-              type="button"
-            >
-              <Icon name="delete" size="sm" />
-            </button>
+            <Can perm={{ parts: ["manageCatalog"] }}>
+              <button
+                aria-label={t("parts_record_purchase")}
+                className="flex h-11 w-11 items-center justify-center rounded-xl text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-primary"
+                onClick={() => onShowPurchase(part)}
+                type="button"
+              >
+                <Icon name="shopping_cart" size="sm" />
+              </button>
+              <button
+                aria-label={t("edit_part")}
+                className="flex h-11 w-11 items-center justify-center rounded-xl text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-primary"
+                onClick={() => onEdit(part)}
+                type="button"
+              >
+                <Icon name="edit" size="sm" />
+              </button>
+              <button
+                aria-label={
+                  isActive ? t("deactivate_part") : t("activate_part")
+                }
+                className={`flex h-11 w-11 items-center justify-center rounded-xl transition-colors ${toggleBtnCls}`}
+                disabled={togglingId === part.id}
+                onClick={() => onShowConfirm(part.id)}
+                type="button"
+              >
+                <Icon name={isActive ? "toggle_on" : "toggle_off"} size="sm" />
+              </button>
+              <button
+                aria-label={t("delete_part")}
+                className="flex h-11 w-11 items-center justify-center rounded-xl text-on-surface-variant transition-colors hover:bg-error-container hover:text-on-error-container"
+                onClick={() => onShowDelete(part.id)}
+                type="button"
+              >
+                <Icon name="delete" size="sm" />
+              </button>
+            </Can>
           </div>
         )}
       </td>
@@ -349,7 +358,7 @@ function MobilePartCard({
         <div className="min-w-0">
           <h3 className={nameCls}>{part.name}</h3>
           <span className="font-mono text-on-surface-variant text-xs">
-            {part.id.slice(0, 8)}
+            {part.code}
           </span>
         </div>
         <span
@@ -375,7 +384,9 @@ function MobilePartCard({
         </div>
         {showCost && (
           <span className="font-bold font-mono text-primary text-sm">
-            {fmt(Number(part.defaultPrice))}
+            {part.costPrice === null || part.costPrice === undefined
+              ? "\u2014"
+              : fmt(Number(part.costPrice))}
           </span>
         )}
       </div>
@@ -429,47 +440,51 @@ function MobilePartCard({
             >
               <Icon name="history" size="sm" />
             </button>
-            <button
-              aria-label={t("parts_record_purchase")}
-              className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-on-surface-variant text-xs transition-all hover:bg-surface-container-high hover:text-primary"
-              onClick={() => onShowPurchase(part)}
-              type="button"
-            >
-              <Icon name="shopping_cart" size="sm" />
-            </button>
-            <button
-              aria-label={t("edit_part")}
-              className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-on-surface-variant text-xs transition-all hover:bg-surface-container-high hover:text-primary"
-              onClick={() => onEdit(part)}
-              type="button"
-            >
-              <Icon name="edit" size="sm" />
-              <span>{t("edit")}</span>
-            </button>
-            <button
-              aria-label={isActive ? t("deactivate_part") : t("activate_part")}
-              className={`flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-xs transition-all ${
-                isActive
-                  ? "text-on-surface-variant hover:bg-surface-container-high hover:text-primary"
-                  : "text-primary hover:bg-primary-container"
-              }`}
-              disabled={togglingId === part.id}
-              onClick={() => onShowConfirm(part.id)}
-              type="button"
-            >
-              <Icon name={isActive ? "toggle_on" : "toggle_off"} size="sm" />
-              <span>
-                {isActive ? t("deactivate_part") : t("activate_part")}
-              </span>
-            </button>
-            <button
-              aria-label={t("delete_part")}
-              className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-on-surface-variant text-xs transition-all hover:bg-error-container hover:text-on-error-container"
-              onClick={() => onShowDelete(part.id)}
-              type="button"
-            >
-              <Icon name="delete" size="sm" />
-            </button>
+            <Can perm={{ parts: ["manageCatalog"] }}>
+              <button
+                aria-label={t("parts_record_purchase")}
+                className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-on-surface-variant text-xs transition-all hover:bg-surface-container-high hover:text-primary"
+                onClick={() => onShowPurchase(part)}
+                type="button"
+              >
+                <Icon name="shopping_cart" size="sm" />
+              </button>
+              <button
+                aria-label={t("edit_part")}
+                className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-on-surface-variant text-xs transition-all hover:bg-surface-container-high hover:text-primary"
+                onClick={() => onEdit(part)}
+                type="button"
+              >
+                <Icon name="edit" size="sm" />
+                <span>{t("edit")}</span>
+              </button>
+              <button
+                aria-label={
+                  isActive ? t("deactivate_part") : t("activate_part")
+                }
+                className={`flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-xs transition-all ${
+                  isActive
+                    ? "text-on-surface-variant hover:bg-surface-container-high hover:text-primary"
+                    : "text-primary hover:bg-primary-container"
+                }`}
+                disabled={togglingId === part.id}
+                onClick={() => onShowConfirm(part.id)}
+                type="button"
+              >
+                <Icon name={isActive ? "toggle_on" : "toggle_off"} size="sm" />
+                <span>
+                  {isActive ? t("deactivate_part") : t("activate_part")}
+                </span>
+              </button>
+              <button
+                aria-label={t("delete_part")}
+                className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl font-bold text-on-surface-variant text-xs transition-all hover:bg-error-container hover:text-on-error-container"
+                onClick={() => onShowDelete(part.id)}
+                type="button"
+              >
+                <Icon name="delete" size="sm" />
+              </button>
+            </Can>
           </>
         )}
       </div>
@@ -515,6 +530,8 @@ function PartsExtraDialogs({
   setPurchasePart,
   setShowForecast,
   showForecast,
+  setShowInventoryAt,
+  showInventoryAt,
 }: {
   movementsPart: PartsCatalog | null;
   purchasePart: PartsCatalog | null;
@@ -522,6 +539,8 @@ function PartsExtraDialogs({
   setPurchasePart: (part: PartsCatalog | null) => void;
   setShowForecast: (show: boolean) => void;
   showForecast: boolean;
+  setShowInventoryAt: (show: boolean) => void;
+  showInventoryAt: boolean;
 }) {
   return (
     <>
@@ -543,6 +562,9 @@ function PartsExtraDialogs({
           onClose={() => setShowForecast(false)}
           setPurchasePart={setPurchasePart}
         />
+      )}
+      {showInventoryAt && (
+        <InventoryAtDialog onClose={() => setShowInventoryAt(false)} />
       )}
     </>
   );
@@ -734,12 +756,12 @@ function PartsDesktopTable({
           </th>
           {showCost && (
             <th
-              aria-sort={getAriaSort(sortBy, sortDir, "defaultPrice")}
+              aria-sort={getAriaSort(sortBy, sortDir, "costPrice")}
               className={sortableCls}
-              onClick={() => onSort("defaultPrice")}
+              onClick={() => onSort("costPrice")}
             >
               {t("unit_cost")}
-              {sortBy === "defaultPrice" && (
+              {sortBy === "costPrice" && (
                 <Icon
                   className="ms-1 align-middle text-primary"
                   name={sortDir === "asc" ? "arrow_upward" : "arrow_downward"}
@@ -805,6 +827,52 @@ function PartsDesktopTable({
   );
 }
 
+function catalogStats(parts: PartsCatalog[]) {
+  const active = parts.filter((part) => part.isActive);
+  return {
+    activeCount: active.length,
+    uniqueSuppliers: new Set(
+      active
+        .filter(
+          (part): part is PartsCatalog & { supplier: string } =>
+            part.supplier !== null
+        )
+        .map((part) => part.supplier)
+    ).size,
+  };
+}
+
+function StockValueMetric({
+  fmt,
+  stockValuation,
+  t,
+}: {
+  fmt: (value: number) => string;
+  stockValuation?: {
+    coverage: { known: number; total: number };
+    value: number;
+  } | null;
+  t: (key: string, options?: Record<string, unknown>) => string;
+}) {
+  const coverage = stockValuation?.coverage ?? null;
+  const value = stockValuation?.value ?? 0;
+  return (
+    <div className="rounded-xl bg-surface-container-low p-4">
+      <p className="font-medium text-on-surface-variant text-xs uppercase tracking-wide">
+        {t("inventory_value")}
+      </p>
+      <p className="mt-1 font-extrabold font-headline text-2xl text-on-surface">
+        {fmt(value)}
+      </p>
+      {coverage && (
+        <p className="mt-1 text-on-surface-variant text-xs">
+          {t("margin_coverage", coverage)}
+        </p>
+      )}
+    </div>
+  );
+}
+
 function EmptyCatalogState({
   onAdd,
   t,
@@ -823,14 +891,16 @@ function EmptyCatalogState({
       <p className="mt-1 mb-6 max-w-xs text-on-surface-variant text-sm">
         {t("empty_catalog_desc")}
       </p>
-      <button
-        className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-primary px-6 py-3 font-bold text-on-primary text-sm shadow-md shadow-primary/10 transition-all hover:bg-primary/90 active:scale-[0.98]"
-        onClick={onAdd}
-        type="button"
-      >
-        <Icon name="add" size="sm" />
-        <span>{t("add_new_part")}</span>
-      </button>
+      <Can perm={{ parts: ["manageCatalog"] }}>
+        <button
+          className="flex min-h-[44px] items-center justify-center gap-2 rounded-xl bg-primary px-6 py-3 font-bold text-on-primary text-sm shadow-md shadow-primary/10 transition-all hover:bg-primary/90 active:scale-[0.98]"
+          onClick={onAdd}
+          type="button"
+        >
+          <Icon name="add" size="sm" />
+          <span>{t("add_new_part")}</span>
+        </button>
+      </Can>
     </div>
   );
 }
@@ -856,12 +926,55 @@ function ToastNotification({
   );
 }
 
+function SupplierInvoicesLink() {
+  const { t } = useTranslation();
+  const [enabled, setEnabled] = useState(false);
+
+  useEffect(() => {
+    api
+      .get("/supplier-invoices/status")
+      .then(({ data }) => setEnabled(Boolean(data.enabled)))
+      .catch(() => setEnabled(false));
+  }, []);
+
+  if (!enabled) {
+    return null;
+  }
+
+  return (
+    <Link
+      className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-secondary px-4 py-3 font-bold text-on-secondary text-sm shadow-md transition-all hover:bg-secondary/90 active:scale-[0.98] sm:flex-none md:px-8"
+      to="/supplier-invoices"
+    >
+      <Icon name="receipt_long" size="sm" />
+      <span className="whitespace-nowrap">
+        {t("supplier_invoices.nav_label")}
+      </span>
+    </Link>
+  );
+}
+
+function InventoryAtButton({ onOpen }: { onOpen: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <button
+      className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-secondary px-4 py-3 font-bold text-on-secondary text-sm shadow-md transition-all hover:bg-secondary/90 active:scale-[0.98] sm:flex-none md:px-8"
+      onClick={onOpen}
+      type="button"
+    >
+      <Icon name="download" size="sm" />
+      <span className="whitespace-nowrap">{t("inventory_at.title")}</span>
+    </button>
+  );
+}
+
 export default function PartsCatalogPage() {
   const { t } = useTranslation();
   const fmt = useFormatCurrency();
   const canViewCost = useCan({ parts: ["viewCost"] });
   const {
     parts,
+    stockValuation,
     isLoading,
     error,
     totalCount,
@@ -913,6 +1026,7 @@ export default function PartsCatalogPage() {
   const [movementsPart, setMovementsPart] = useState<PartsCatalog | null>(null);
   const [purchasePart, setPurchasePart] = useState<PartsCatalog | null>(null);
   const [showForecast, setShowForecast] = useState(false);
+  const [showInventoryAt, setShowInventoryAt] = useState(false);
   const [toast, setToast] = useState<{
     isError: boolean;
     message: string;
@@ -921,10 +1035,28 @@ export default function PartsCatalogPage() {
 
   const debouncedSearch = useDebounce(search, 300);
 
+  // One timer at a time: a second toast clears the first's timer instead of
+  // letting it fire early and hide the newer message.
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const showToast = useCallback((message: string, isError = false) => {
     setToast({ isError, message });
-    setTimeout(() => setToast(null), 4000);
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 4000);
   }, []);
+
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    },
+    []
+  );
 
   const fetchParams = useMemo(
     () => ({
@@ -952,7 +1084,11 @@ export default function PartsCatalogPage() {
         const mul = sortDir === "asc" ? 1 : -1;
         const av = a[sortBy];
         const bv = b[sortBy];
-        if (typeof av === "string" && typeof bv === "string") {
+        if (
+          sortBy !== "costPrice" &&
+          typeof av === "string" &&
+          typeof bv === "string"
+        ) {
           return mul * av.localeCompare(bv);
         }
         return mul * (Number(av) - Number(bv));
@@ -971,25 +1107,7 @@ export default function PartsCatalogPage() {
     });
   }, []);
 
-  const { activeCount, catalogValue, uniqueSuppliers } = useMemo(() => {
-    const active = parts.filter((p) => p.isActive);
-    return {
-      activeCount: active.length,
-      // Value of what is on the shelf: unit cost × quantity in stock.
-      catalogValue: active.reduce(
-        (acc, p) =>
-          acc + Number(p.defaultPrice) * Math.max(0, p.stockQuantity ?? 0),
-        0
-      ),
-      uniqueSuppliers: new Set(
-        active
-          .filter(
-            (p): p is PartsCatalog & { supplier: string } => p.supplier !== null
-          )
-          .map((p) => p.supplier)
-      ).size,
-    };
-  }, [parts]);
+  const { activeCount, uniqueSuppliers } = catalogStats(parts);
 
   const handleAddPart = async (data: AddPartSubmitData) => {
     if (!data.category) {
@@ -999,6 +1117,7 @@ export default function PartsCatalogPage() {
     try {
       await createPart({
         category: data.category,
+        code: data.code,
         defaultPrice: data.defaultPrice,
         name: data.name,
         supplier: data.supplier || undefined,
@@ -1021,6 +1140,7 @@ export default function PartsCatalogPage() {
     try {
       await togglePartActive(part.id, !part.isActive);
       showToast(t("part_status_changed"));
+      await fetchParts(fetchParams);
     } catch {
       showToast(t("failed_to_update_status"), true);
     } finally {
@@ -1042,17 +1162,20 @@ export default function PartsCatalogPage() {
     }
     try {
       await updatePart(editingPart.id, {
+        code: data.code,
         name: data.name,
         category: data.category,
         defaultPrice: data.defaultPrice,
         supplier: data.supplier || undefined,
         supplierId: data.supplierId,
+        costPrice: data.costPrice,
         isActive: data.isActive,
         listedOnline: data.listedOnline,
         reorderLevel: data.reorderLevel,
       });
       setEditingPart(null);
       showToast(t("part_updated_successfully"));
+      await fetchParts(fetchParams);
     } catch {
       showToast(t("errors.update_part"), true);
     }
@@ -1063,6 +1186,7 @@ export default function PartsCatalogPage() {
     try {
       await deletePart(part.id);
       showToast(t("part_deleted_successfully"));
+      await fetchParts(fetchParams);
     } catch {
       showToast(t("failed_to_delete_part"), true);
     }
@@ -1100,14 +1224,20 @@ export default function PartsCatalogPage() {
             {t("parts_inventory_desc")}
           </p>
         </div>
-        <button
-          className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 font-bold text-on-primary text-sm shadow-md shadow-primary/10 transition-all hover:bg-primary/90 active:scale-[0.98] sm:flex-none md:px-8"
-          onClick={() => setShowAddModal(true)}
-          type="button"
-        >
-          <Icon name="add" size="sm" />
-          <span className="whitespace-nowrap">{t("add_new_part")}</span>
-        </button>
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <SupplierInvoicesLink />
+          <Can perm={{ parts: ["manageCatalog"] }}>
+            <InventoryAtButton onOpen={() => setShowInventoryAt(true)} />
+            <button
+              className="flex min-h-[44px] flex-1 items-center justify-center gap-2 rounded-xl bg-primary px-4 py-3 font-bold text-on-primary text-sm shadow-md shadow-primary/10 transition-all hover:bg-primary/90 active:scale-[0.98] sm:flex-none md:px-8"
+              onClick={() => setShowAddModal(true)}
+              type="button"
+            >
+              <Icon name="add" size="sm" />
+              <span className="whitespace-nowrap">{t("add_new_part")}</span>
+            </button>
+          </Can>
+        </div>
       </div>
 
       {!showEmptyCatalog && (
@@ -1131,14 +1261,11 @@ export default function PartsCatalogPage() {
               </p>
             </div>
             {canViewCost && (
-              <div className="rounded-xl bg-surface-container-low p-4">
-                <p className="font-medium text-on-surface-variant text-xs uppercase tracking-wide">
-                  {t("inventory_value")}
-                </p>
-                <p className="mt-1 font-extrabold font-headline text-2xl text-on-surface">
-                  {fmt(catalogValue)}
-                </p>
-              </div>
+              <StockValueMetric
+                fmt={fmt}
+                stockValuation={stockValuation}
+                t={t}
+              />
             )}
             <div className="rounded-xl bg-surface-container-low p-4">
               <p className="font-medium text-on-surface-variant text-xs uppercase tracking-wide">
@@ -1350,7 +1477,9 @@ export default function PartsCatalogPage() {
         setMovementsPart={setMovementsPart}
         setPurchasePart={setPurchasePart}
         setShowForecast={setShowForecast}
+        setShowInventoryAt={setShowInventoryAt}
         showForecast={showForecast}
+        showInventoryAt={showInventoryAt}
       />
 
       {toast && (

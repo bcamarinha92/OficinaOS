@@ -9,13 +9,23 @@ const mocks = vi.hoisted(() => ({
   ),
   disconnectEvolutionInstance: vi.fn(async () => ({ success: true })),
   getEvolutionState: vi.fn(async () => "open"),
+  hasIsolatedNetNs: vi.fn(() => false),
   isEncrypted: vi.fn(() => true),
   pairEvolutionInstance: vi.fn(async () => ({
     pairingCode: "1234-5678",
     qrBase64: "data:image/png;base64,AAA",
   })),
+  primaryLanIpv4: vi.fn((): string | null => null),
   pushCredentialsToCloud: vi.fn(async () => false),
+  setEvolutionWebhook: vi.fn(async () => ({ success: true })),
+  syncWhatsAppTemplates: vi.fn(async () => ({})),
   upsertWhatsAppSettings: vi.fn(async (p: unknown) => p),
+}));
+
+vi.mock("../lib/mdns.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../lib/mdns.js")>()),
+  hasIsolatedNetNs: mocks.hasIsolatedNetNs,
+  primaryLanIpv4: mocks.primaryLanIpv4,
 }));
 
 vi.mock("../lib/crypto.js", () => ({
@@ -26,15 +36,22 @@ vi.mock("../lib/crypto.js", () => ({
 
 vi.mock("../services/evolution.service.js", () => ({
   disconnectEvolutionInstance: mocks.disconnectEvolutionInstance,
+  EVOLUTION_WEBHOOK_TOKEN_HEADER: "x-oficinaos-webhook-token",
   getEvolutionState: mocks.getEvolutionState,
   pairEvolutionInstance: mocks.pairEvolutionInstance,
   sendEvolutionText: vi.fn(async () => ({ success: true })),
+  setEvolutionWebhook: mocks.setEvolutionWebhook,
 }));
 
 vi.mock("../services/whatsapp-channel.js", async () => {
   const actual = await vi.importActual("../services/whatsapp-channel.js");
   return { ...actual, pushCredentialsToCloud: mocks.pushCredentialsToCloud };
 });
+
+vi.mock("../services/whatsapp-templates.service.js", () => ({
+  getWhatsAppTemplateStatuses: vi.fn(async () => ({})),
+  syncWhatsAppTemplates: mocks.syncWhatsAppTemplates,
+}));
 
 vi.mock("../services/settings.service.js", () => ({
   getAiSettings: vi.fn(async () => ({})),
@@ -75,10 +92,13 @@ vi.mock("../services/update.service.js", () => ({
   startUpdate: vi.fn(async () => ({})),
 }));
 
+import { resetEnvForTests } from "../config/env.js";
 import { resolveWhatsAppChannel } from "../services/whatsapp-channel.js";
 
 const EVO_ROW = {
-  cloudEntitlements: ["whatsapp-bot"],
+  // No entitlements on purpose — desde 2026-11-23 todo o WhatsApp é Pro;
+  // testes que exercitam o caminho Pro usam PRO_EVO_ROW.
+  cloudEntitlements: [],
   evolutionApiKeyEncrypted: "enc:key",
   evolutionInstance: "oficinaos",
   evolutionUrl: "http://evolution:8080",
@@ -101,6 +121,12 @@ function fakePrisma(row: Record<string, unknown> = EVO_ROW) {
     },
   };
 }
+
+const PRO_EVO_ROW = {
+  ...EVO_ROW,
+  cloudEntitlements: ["whatsapp-bot"],
+  cloudSyncedAt: new Date(),
+};
 
 vi.mock("../repositories/settings.repository.js", () => ({
   findShopSettingsUnique: vi.fn(async () => null),
@@ -145,11 +171,19 @@ function buildApp(prisma: unknown) {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  mocks.hasIsolatedNetNs.mockReturnValue(false);
+  mocks.primaryLanIpv4.mockReturnValue(null);
+  delete process.env.APP_URL;
+  resetEnvForTests();
 });
 
 describe("resolveWhatsAppChannel — transporte evolution", () => {
-  it("resolves the local channel with entitlement + disclaimer", () => {
-    const channel = resolveWhatsAppChannel(EVO_ROW);
+  it("returns null without the whatsapp-bot module (Pro since 2026-11-23)", () => {
+    expect(resolveWhatsAppChannel(EVO_ROW)).toBeNull();
+  });
+
+  it("resolves the local channel with module + disclaimer accepted", () => {
+    const channel = resolveWhatsAppChannel(PRO_EVO_ROW);
     expect(channel).toEqual({
       config: {
         apiKey: "evo-key",
@@ -160,17 +194,9 @@ describe("resolveWhatsAppChannel — transporte evolution", () => {
     });
   });
 
-  it("returns null without the whatsapp-bot entitlement", () => {
-    const channel = resolveWhatsAppChannel({
-      ...EVO_ROW,
-      cloudEntitlements: [],
-    });
-    expect(channel).toBeNull();
-  });
-
   it("returns null without the disclaimer acceptance", () => {
     const channel = resolveWhatsAppChannel({
-      ...EVO_ROW,
+      ...PRO_EVO_ROW,
       whatsappLocalDisclaimerAt: null,
     });
     expect(channel).toBeNull();
@@ -178,20 +204,20 @@ describe("resolveWhatsAppChannel — transporte evolution", () => {
 
   it("returns null when disabled or transport is meta", () => {
     expect(
-      resolveWhatsAppChannel({ ...EVO_ROW, whatsappEnabled: false })
+      resolveWhatsAppChannel({ ...PRO_EVO_ROW, whatsappEnabled: false })
     ).toBeNull();
     expect(
-      resolveWhatsAppChannel({ ...EVO_ROW, whatsappTransport: "meta" })
+      resolveWhatsAppChannel({ ...PRO_EVO_ROW, whatsappTransport: "meta" })
     ).toBeNull();
   });
 
   it("returns null without URL or undecryptable key", () => {
     expect(
-      resolveWhatsAppChannel({ ...EVO_ROW, evolutionUrl: null })
+      resolveWhatsAppChannel({ ...PRO_EVO_ROW, evolutionUrl: null })
     ).toBeNull();
     expect(
       resolveWhatsAppChannel({
-        ...EVO_ROW,
+        ...PRO_EVO_ROW,
         evolutionApiKeyEncrypted: "bad",
       })
     ).toBeNull();
@@ -208,7 +234,8 @@ describe("PUT /api/settings/whatsapp — gates evolution", () => {
     transport: "evolution",
   };
 
-  it("blocks enabling local transport without whatsapp-bot module", async () => {
+  it("rejects enabling without the whatsapp-bot module → 402", async () => {
+    // Decisão 2026-11-23: grátis não envia nada — nem pela Evolution.
     const app = buildApp(fakePrisma({ ...EVO_ROW, cloudEntitlements: [] }));
     const res = await app.inject({
       method: "PUT",
@@ -222,7 +249,7 @@ describe("PUT /api/settings/whatsapp — gates evolution", () => {
 
   it("requires the disclaimer when enabling local transport", async () => {
     const app = buildApp(
-      fakePrisma({ ...EVO_ROW, whatsappLocalDisclaimerAt: null })
+      fakePrisma({ ...PRO_EVO_ROW, whatsappLocalDisclaimerAt: null })
     );
     const res = await app.inject({
       method: "PUT",
@@ -234,8 +261,8 @@ describe("PUT /api/settings/whatsapp — gates evolution", () => {
     expect(mocks.upsertWhatsAppSettings).not.toHaveBeenCalled();
   });
 
-  it("enables local transport with entitlement + disclaimer", async () => {
-    const app = buildApp(fakePrisma());
+  it("enables local transport with module + disclaimer accepted", async () => {
+    const app = buildApp(fakePrisma(PRO_EVO_ROW));
     const res = await app.inject({
       method: "PUT",
       payload,
@@ -246,7 +273,7 @@ describe("PUT /api/settings/whatsapp — gates evolution", () => {
   });
 
   it("accepts the stored disclaimer on later saves", async () => {
-    const app = buildApp(fakePrisma());
+    const app = buildApp(fakePrisma(PRO_EVO_ROW));
     const res = await app.inject({
       method: "PUT",
       payload: { ...payload, disclaimerAccepted: undefined },
@@ -260,6 +287,7 @@ describe("PUT /api/settings/whatsapp — gates evolution", () => {
       fakePrisma({
         ...EVO_ROW,
         cloudEntitlements: ["whatsapp-bot", "remarketing"],
+        cloudSyncedAt: new Date(),
       })
     );
     const res = await app.inject({
@@ -271,13 +299,85 @@ describe("PUT /api/settings/whatsapp — gates evolution", () => {
     expect(mocks.upsertWhatsAppSettings).not.toHaveBeenCalled();
   });
 
-  it("does not gate the meta transport", async () => {
+  it("trackingBaseUrl sozinho (gravação parcial) re-sincroniza os templates — só em cloud", async () => {
+    // O formulário grava enabled+URL juntos, mas a condicional {{if}} do
+    // corpo Meta depende do URL — uma gravação parcial só com o URL (ou
+    // a string vazia que o remove) tem de disparar o re-sync na mesma.
+    // O re-sync só corre quando o canal resolve para cloud (Pro).
+    const cloudRow = {
+      ...PRO_EVO_ROW,
+      cloudApiUrl: "https://cloud.example",
+      cloudShopTokenEncrypted: "enc:key",
+      whatsappCredentialsAtCloud: true,
+      whatsappTransport: "meta",
+    };
+    const app = buildApp(fakePrisma(cloudRow));
+    const res = await app.inject({
+      method: "PUT",
+      payload: { trackingBaseUrl: "https://loja.example.com" },
+      url: "/api/settings/whatsapp",
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mocks.syncWhatsAppTemplates).toHaveBeenCalledOnce();
+
+    mocks.syncWhatsAppTemplates.mockClear();
+    const res2 = await app.inject({
+      method: "PUT",
+      payload: { trackingBaseUrl: "" },
+      url: "/api/settings/whatsapp",
+    });
+    expect(res2.statusCode).toBe(200);
+    expect(mocks.syncWhatsAppTemplates).toHaveBeenCalledOnce();
+  });
+
+  it("não re-sincroniza templates fora do modo cloud (evolution/local)", async () => {
+    // enabled ou trackingBaseUrl não disparam sync fora do modo cloud.
+    const app = buildApp(fakePrisma(PRO_EVO_ROW));
+    for (const payload of [
+      { enabled: true, transport: "evolution", disclaimerAccepted: true },
+      { trackingBaseUrl: "https://loja.example.com" },
+    ]) {
+      const res = await app.inject({
+        method: "PUT",
+        payload,
+        url: "/api/settings/whatsapp",
+      });
+      expect(res.statusCode).toBe(200);
+    }
+    expect(mocks.syncWhatsAppTemplates).not.toHaveBeenCalled();
+  });
+
+  it("gravação sem URL nem enabled não re-sincroniza templates", async () => {
+    const app = buildApp(fakePrisma(PRO_EVO_ROW));
+    const res = await app.inject({
+      method: "PUT",
+      payload: { pickupReminderTemplate: "default" },
+      url: "/api/settings/whatsapp",
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mocks.syncWhatsAppTemplates).not.toHaveBeenCalled();
+  });
+
+  it("meta transport is also Pro — enabling without module → 402", async () => {
     const app = buildApp(
       fakePrisma({
         ...EVO_ROW,
         cloudEntitlements: [],
         whatsappTransport: "meta",
       })
+    );
+    const res = await app.inject({
+      method: "PUT",
+      payload: { enabled: true, transport: "meta" },
+      url: "/api/settings/whatsapp",
+    });
+    expect(res.statusCode).toBe(402);
+    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
+  });
+
+  it("meta transport enables with the whatsapp-bot module", async () => {
+    const app = buildApp(
+      fakePrisma({ ...PRO_EVO_ROW, whatsappTransport: "meta" })
     );
     const res = await app.inject({
       method: "PUT",
@@ -309,17 +409,19 @@ describe("Evolution pairing/status routes", () => {
     expect(res.json().state).toBe("connecting");
   });
 
-  it("pair requires the whatsapp-bot module", async () => {
+  it("pair without the whatsapp-bot entitlement → 402 (Pro transport)", async () => {
     const app = buildApp(fakePrisma({ ...EVO_ROW, cloudEntitlements: [] }));
     const res = await app.inject({
       method: "POST",
       url: "/api/settings/whatsapp/evolution/pair",
     });
     expect(res.statusCode).toBe(402);
+    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
+    expect(mocks.pairEvolutionInstance).not.toHaveBeenCalled();
   });
 
   it("pair returns QR + pairing code", async () => {
-    const app = buildApp(fakePrisma());
+    const app = buildApp(fakePrisma(PRO_EVO_ROW));
     const res = await app.inject({
       method: "POST",
       url: "/api/settings/whatsapp/evolution/pair",
@@ -331,7 +433,7 @@ describe("Evolution pairing/status routes", () => {
     expect(body.pairingCode).toBe("1234-5678");
   });
 
-  it("disconnect calls logout on the instance", async () => {
+  it("disconnect calls logout on the instance — teardown stays free", async () => {
     const app = buildApp(fakePrisma());
     const res = await app.inject({
       method: "POST",
@@ -343,5 +445,222 @@ describe("Evolution pairing/status routes", () => {
       baseUrl: "http://evolution:8080",
       instance: "oficinaos",
     });
+  });
+});
+
+describe("Evolution inbound webhook registration (MESSAGES_UPSERT)", () => {
+  const BOT_ROW = {
+    ...EVO_ROW,
+    evolutionWebhookToken: "evo-tok",
+    whatsappBotDisclaimerAt: new Date("2026-01-01"),
+  };
+
+  const PRO_BOT_ROW = {
+    ...BOT_ROW,
+    cloudEntitlements: ["whatsapp-bot"],
+    cloudSyncedAt: new Date(),
+  };
+
+  /** PUT /settings/whatsapp com transporte evolution — dispara o registo
+   *  do webhook (botDisclaimerAccepted ou transport=evolution). */
+  async function saveWhatsApp(host: string) {
+    const app = buildApp(fakePrisma(PRO_BOT_ROW));
+    return await app.inject({
+      headers: { host },
+      method: "PUT",
+      payload: { botDisclaimerAccepted: true, transport: "evolution" },
+      url: "/api/settings/whatsapp",
+    });
+  }
+
+  const lastWebhookCall = () =>
+    mocks.setEvolutionWebhook.mock.calls.at(-1) as
+      | [
+          { apiKey: string; baseUrl: string; instance: string },
+          { headers?: Record<string, string>; url: string },
+        ]
+      | undefined;
+
+  it("registers the webhook when whatsapp-bot is entitled", async () => {
+    const res = await saveWhatsApp("192.168.1.10:4000");
+    expect(res.statusCode).toBe(200);
+    expect(mocks.setEvolutionWebhook).toHaveBeenCalledWith(
+      {
+        apiKey: "evo-key",
+        baseUrl: "http://evolution:8080",
+        instance: "oficinaos",
+      },
+      {
+        // O segredo vai no header — nunca no path (Finding ronda 2).
+        headers: { "x-oficinaos-webhook-token": "evo-tok" },
+        url: "http://192.168.1.10:4000/api/public/whatsapp/evolution/inbound",
+      }
+    );
+  });
+
+  it("localhost com IP LAN → callback no IP LAN real (porta do pedido)", async () => {
+    // Single-PC: o staff abre localhost mas a Evolution noutro PC da
+    // LAN não resolve esse nome — o IPv4 LAN é o endereço alcançável.
+    mocks.primaryLanIpv4.mockReturnValue("192.168.1.20");
+    const res = await saveWhatsApp("localhost:4000");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "http://192.168.1.20:4000/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("localhost sem IP LAN + APP_URL → callback na APP_URL configurada", async () => {
+    // Contentor com netns isolado (Docker): nem localhost nem IP LAN
+    // servem — a APP_URL pública é a única morada alcançável.
+    mocks.primaryLanIpv4.mockReturnValue(null);
+    process.env.APP_URL = "https://oficinaos.example.com";
+    resetEnvForTests();
+    const res = await saveWhatsApp("localhost:4000");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "https://oficinaos.example.com/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("localhost sem IP LAN nem APP_URL em netns isolado → fallback docker app:PORT", async () => {
+    // wa-local: app e Evolution na mesma network do compose — o nome do
+    // serviço é alcançável mesmo sem IP LAN nem domínio configurado.
+    mocks.primaryLanIpv4.mockReturnValue(null);
+    mocks.hasIsolatedNetNs.mockReturnValue(true);
+    const res = await saveWhatsApp("localhost:4000");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "http://app:4000/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("localhost sem rede nenhuma → não regista (sem URL alcançável)", async () => {
+    mocks.primaryLanIpv4.mockReturnValue(null);
+    mocks.hasIsolatedNetNs.mockReturnValue(false);
+    const res = await saveWhatsApp("localhost:4000");
+    expect(res.statusCode).toBe(200);
+    expect(mocks.setEvolutionWebhook).not.toHaveBeenCalled();
+  });
+
+  it("«localhost.evil.com» NÃO é loopback — HTTPS (prefixo enganoso)", async () => {
+    // Regressão SEC: o teste de loopback por prefixo tratava qualquer
+    // nome começado por «localhost» como interno e o token do webhook
+    // seguia em HTTP claro para um host público.
+    const res = await saveWhatsApp("localhost.evil.com");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "https://localhost.evil.com/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("«127.evil.com» NÃO é loopback — HTTPS (prefixo enganoso)", async () => {
+    const res = await saveWhatsApp("127.evil.com");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "https://127.evil.com/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("127.0.0.1 continua loopback — substitui pelo IP LAN", async () => {
+    mocks.primaryLanIpv4.mockReturnValue("192.168.1.20");
+    const res = await saveWhatsApp("127.0.0.1:4000");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "http://192.168.1.20:4000/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("APP_URL em HTTPS nunca desce para HTTP mesmo com host privado", async () => {
+    // O esquema derivado do host rebaixava a APP_URL configurada — a
+    // loja declarou TLS e o token não pode descer para HTTP.
+    mocks.primaryLanIpv4.mockReturnValue(null);
+    process.env.APP_URL = "https://192.168.1.10:4000";
+    resetEnvForTests();
+    const res = await saveWhatsApp("localhost:4000");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "https://192.168.1.10:4000/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("host público → callback em HTTPS (token não viaja em claro)", async () => {
+    const res = await saveWhatsApp("oficinaos.example.com");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "https://oficinaos.example.com/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("host público com porta → HTTPS preserva a porta explícita", async () => {
+    const res = await saveWhatsApp("oficinaos.example.com:8443");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "https://oficinaos.example.com:8443/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("host .local (mDNS) → HTTP — continua LAN/trusted", async () => {
+    const res = await saveWhatsApp("oficinaos.local:4000");
+    expect(res.statusCode).toBe(200);
+    expect(lastWebhookCall()?.[1].url).toBe(
+      "http://oficinaos.local:4000/api/public/whatsapp/evolution/inbound"
+    );
+  });
+
+  it("skips registration without the whatsapp-bot entitlement — a stale disclaimer does not keep it alive", async () => {
+    const app = buildApp(
+      fakePrisma({
+        ...BOT_ROW,
+        cloudEntitlements: [],
+        cloudSyncedAt: new Date(),
+      })
+    );
+    // Sem botDisclaimerAccepted: a gravação passa (não ativa o bot) e o
+    // registo interno do webhook salta por falta de entitlement.
+    const res = await app.inject({
+      headers: { host: "192.168.1.10:4000" },
+      method: "PUT",
+      payload: { transport: "evolution" },
+      url: "/api/settings/whatsapp",
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mocks.setEvolutionWebhook).not.toHaveBeenCalled();
+  });
+
+  it("rejects accepting the bot term without the module → 402", async () => {
+    const app = buildApp(
+      fakePrisma({
+        ...BOT_ROW,
+        cloudEntitlements: [],
+        cloudSyncedAt: new Date(),
+      })
+    );
+    const res = await app.inject({
+      headers: { host: "192.168.1.10:4000" },
+      method: "PUT",
+      payload: { botDisclaimerAccepted: true, transport: "evolution" },
+      url: "/api/settings/whatsapp",
+    });
+    expect(res.statusCode).toBe(402);
+    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
+    expect(mocks.setEvolutionWebhook).not.toHaveBeenCalled();
+  });
+
+  it("skips registration when the entitlement cache is stale (>24h)", async () => {
+    const app = buildApp(
+      fakePrisma({
+        ...BOT_ROW,
+        cloudEntitlements: ["whatsapp-bot"],
+        cloudSyncedAt: new Date(Date.now() - 25 * 3600 * 1000),
+      })
+    );
+    const res = await app.inject({
+      headers: { host: "192.168.1.10:4000" },
+      method: "PUT",
+      payload: { transport: "evolution" },
+      url: "/api/settings/whatsapp",
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mocks.setEvolutionWebhook).not.toHaveBeenCalled();
   });
 });

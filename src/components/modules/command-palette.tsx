@@ -24,6 +24,8 @@ import {
 } from "@/lib/global-search";
 import { useAuthStore } from "@/stores/auth";
 import { useCommandPaletteStore } from "@/stores/command-palette";
+import { usePontoStore } from "@/stores/ponto";
+import { useShopModeStore } from "@/stores/shop-mode";
 import { useUiStore } from "@/stores/ui";
 
 const DEBOUNCE_MS = 200;
@@ -91,6 +93,14 @@ export default function CommandPalette() {
   // they are not allowed to see.
   const canSeeParts = can(role, { parts: ["viewCatalog"] });
   const canSeeRepairs = can(role, { repairs: ["viewCatalog"] });
+  // /ponto é gated por entitlement — a paleta usa o mesmo estado que a
+  // sidebar/bottom-nav para não oferecer uma página trancada.
+  const pontoEnabled = usePontoStore((s) => s.enabled);
+  const pontoCleanup = usePontoStore((s) => s.photoCleanupWarnings);
+  const pontoCleanupPending = pontoCleanup.length > 0;
+  const pontoHasRecords = usePontoStore((s) => s.hasRecords);
+  const fetchPontoStatus = usePontoStore((s) => s.fetchStatus);
+  const isPontoOnly = useShopModeStore((s) => s.shopMode === "ponto_only");
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -124,6 +134,12 @@ export default function CommandPalette() {
     }
   }, [isOpen]);
 
+  useEffect(() => {
+    if (pontoEnabled === null) {
+      fetchPontoStatus().catch(() => undefined);
+    }
+  }, [pontoEnabled, fetchPontoStatus]);
+
   /**
    * Two-step sign out, mirroring the sidebar: the first press arms it and the
    * second acts. Without this, a stray Enter in a palette full of one-key
@@ -149,8 +165,29 @@ export default function CommandPalette() {
   );
 
   const commands = useMemo(
-    () => buildCommands({ logout, navigate, openIntakeModal, role, signOut }),
-    [logout, navigate, openIntakeModal, role, signOut]
+    () =>
+      buildCommands({
+        logout,
+        navigate,
+        openIntakeModal,
+        pontoEnabled: pontoEnabled === true,
+        pontoCleanupPending,
+        pontoHasRecords: pontoHasRecords === true,
+        pontoOnly: isPontoOnly,
+        role,
+        signOut,
+      }),
+    [
+      logout,
+      navigate,
+      openIntakeModal,
+      pontoEnabled,
+      pontoCleanupPending,
+      pontoHasRecords,
+      isPontoOnly,
+      role,
+      signOut,
+    ]
   );
 
   const matched = useMemo(
@@ -160,7 +197,7 @@ export default function CommandPalette() {
 
   // Records only mean something once there is a term to match, and the static
   // list is exactly what someone wants on first open.
-  const showRecords = isSearchable(query);
+  const showRecords = isSearchable(query) && !isPontoOnly;
 
   useEffect(() => {
     if (!(isOpen && showRecords)) {

@@ -11,9 +11,12 @@ import type { SettingsAiTabHandle } from "@/components/modules/settings/settings
 import SettingsAiTab from "@/components/modules/settings/settings-ai-tab";
 import SettingsCloudTab from "@/components/modules/settings/settings-cloud-tab";
 import SettingsDataTab from "@/components/modules/settings/settings-data-tab";
+import SettingsInvoicingSection from "@/components/modules/settings/settings-invoicing-section";
+import SettingsMcpAdminSection from "@/components/modules/settings/settings-mcp-local-section";
 import SettingsNotificationsTab from "@/components/modules/settings/settings-notifications-tab";
 import type { SettingsShopTabHandle } from "@/components/modules/settings/settings-shop-tab";
 import SettingsShopTab from "@/components/modules/settings/settings-shop-tab";
+import SettingsTradeTab from "@/components/modules/settings/settings-trade-tab";
 import SettingsUsersTab from "@/components/modules/settings/settings-users-tab";
 import TemplateEditor from "@/components/modules/settings/template-editor";
 import UnsavedChangesBar from "@/components/modules/settings/unsaved-changes-bar";
@@ -26,21 +29,35 @@ import { useDemoMode } from "@/lib/demo";
 import { useSettingsStore } from "@/stores/settings";
 import { useUsersStore } from "@/stores/users";
 
-type SettingsTab = "ai" | "cloud" | "shop" | "notifications" | "users" | "data";
+type SettingsTab =
+  | "ai"
+  | "cloud"
+  | "shop"
+  | "trade"
+  | "notifications"
+  | "users"
+  | "data";
 
 const TAB_KEYS: SettingsTab[] = [
   "ai",
   "cloud",
   "shop",
+  "trade",
   "notifications",
   "users",
   "data",
 ];
 
+// Modo só ponto: empresa/loja, funcionários e ligações Cloud (WhatsApp,
+// SMS e ponto). AI, modelos de clientes e importação/exportação de
+// reparações não fazem parte da superfície standalone.
+const PONTO_ONLY_TAB_KEYS: SettingsTab[] = ["cloud", "shop", "users"];
+
 const TAB_ICONS: Record<SettingsTab, string> = {
   ai: "psychology",
   cloud: "cloud",
   shop: "storefront",
+  trade: "currency_exchange",
   notifications: "notifications",
   users: "group",
   data: "database",
@@ -50,7 +67,7 @@ export default function SettingsPage() {
   const { t } = useTranslation();
   const isDemo = useDemoMode();
   const baseId = useId();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [activeTab, setActiveTab] = useState<SettingsTab>(() => {
     const requestedTab = searchParams.get("tab") as SettingsTab | null;
     return requestedTab && TAB_KEYS.includes(requestedTab)
@@ -72,6 +89,7 @@ export default function SettingsPage() {
     ai: null,
     cloud: null,
     shop: null,
+    trade: null,
     notifications: null,
     users: null,
     data: null,
@@ -82,29 +100,38 @@ export default function SettingsPage() {
 
   const { notificationTemplates, fetchNotificationTemplates } =
     useSettingsStore();
+  const isPontoOnly = useSettingsStore(
+    (s) => s.shopSettings?.shopMode === "ponto_only"
+  );
+  const visibleTabKeys = isPontoOnly ? PONTO_ONLY_TAB_KEYS : TAB_KEYS;
   const navigate = useNavigate();
   const { markDirty, isDirty } = useDirtyState();
 
   useModalEffects(pendingTab !== null, () => setPendingTab(null), dialogRef);
 
+  useEffect(() => {
+    if (!visibleTabKeys.includes(activeTab)) {
+      setActiveTab("shop");
+      setSearchParams({ tab: "shop" });
+    }
+  }, [visibleTabKeys, activeTab, setSearchParams]);
+
   // Deep links (?tab=...) also drive tab switching — browser back/forward,
   // links from other pages. The dirty-form guard still applies.
   useEffect(() => {
     const requestedTab = searchParams.get("tab") as SettingsTab | null;
-    if (!(requestedTab && TAB_KEYS.includes(requestedTab))) {
+    if (!(requestedTab && visibleTabKeys.includes(requestedTab))) {
       return;
     }
-    setActiveTab((current) => {
-      if (current === requestedTab) {
-        return current;
-      }
-      if (isDirty(current)) {
-        setPendingTab(requestedTab);
-        return current;
-      }
-      return requestedTab;
-    });
-  }, [searchParams, isDirty]);
+    if (requestedTab === activeTab) {
+      return;
+    }
+    if (isDirty(activeTab)) {
+      setPendingTab(requestedTab);
+      return;
+    }
+    setActiveTab(requestedTab);
+  }, [searchParams, activeTab, isDirty, visibleTabKeys]);
 
   useEffect(() => {
     if (activeTab === "notifications" && notificationTemplates.length === 0) {
@@ -118,19 +145,22 @@ export default function SettingsPage() {
   const headingId = (key: SettingsTab) => `${baseId}-heading-${key}`;
   const panelId = (key: SettingsTab) => `${baseId}-panel-${key}`;
 
-  const tabs: { key: SettingsTab; label: string }[] = [
+  const allTabs: { key: SettingsTab; label: string }[] = [
     { key: "ai", label: t("ai_settings_title") },
     { key: "cloud", label: t("cloud_settings_title") },
     { key: "shop", label: t("shop_information") },
+    { key: "trade", label: t("trade_settings_title") },
     { key: "notifications", label: t("notifications_settings") },
     { key: "users", label: t("users_management") },
     { key: "data", label: t("data_io.tab") },
   ];
+  const tabs = allTabs.filter((tab) => visibleTabKeys.includes(tab.key));
 
   const sectionDescriptions: Record<SettingsTab, string> = {
     ai: t("ai_settings_description"),
     cloud: t("cloud_settings_desc"),
     shop: t("shop_information_desc"),
+    trade: t("trade_settings_desc"),
     notifications: t("notifications_settings_desc"),
     users: t("users_management_desc"),
     data: t("data_io.tab_desc"),
@@ -144,6 +174,9 @@ export default function SettingsPage() {
       return;
     }
     setActiveTab(key);
+    // Keep the URL in sync — the deep-link effect otherwise reads the stale
+    // ?tab= param and flips straight back to it.
+    setSearchParams({ tab: key });
     tabRefs.current[key]?.focus();
   }
 
@@ -158,25 +191,26 @@ export default function SettingsPage() {
     }
     markDirty(activeTab, false);
     setActiveTab(pendingTab);
+    setSearchParams({ tab: pendingTab });
     tabRefs.current[pendingTab]?.focus();
     setPendingTab(null);
   }
 
   function handleTabKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
-    const idx = TAB_KEYS.indexOf(activeTab);
+    const idx = visibleTabKeys.indexOf(activeTab);
     let next: number | undefined;
     if (e.key === "ArrowRight" || e.key === "ArrowDown") {
-      next = (idx + 1) % TAB_KEYS.length;
+      next = (idx + 1) % visibleTabKeys.length;
     } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
-      next = (idx - 1 + TAB_KEYS.length) % TAB_KEYS.length;
+      next = (idx - 1 + visibleTabKeys.length) % visibleTabKeys.length;
     } else if (e.key === "Home") {
       next = 0;
     } else if (e.key === "End") {
-      next = TAB_KEYS.length - 1;
+      next = visibleTabKeys.length - 1;
     }
     if (next !== undefined) {
       e.preventDefault();
-      switchTab(TAB_KEYS[next]);
+      switchTab(visibleTabKeys[next]);
     }
   }
 
@@ -301,8 +335,16 @@ export default function SettingsPage() {
                 ref={aiTabRef}
               />
             )}
+            {activeTab === "cloud" && isDemo && (
+              <SettingsInvoicingSection
+                onToast={(msg, type) =>
+                  type === "error" ? toast.error(msg) : toast.success(msg)
+                }
+              />
+            )}
             {activeTab === "cloud" && !isDemo && (
               <SettingsCloudTab
+                onDirtyChange={(d) => markDirty("cloud", d)}
                 onToast={(msg, type) =>
                   type === "error" ? toast.error(msg) : toast.success(msg)
                 }
@@ -318,20 +360,36 @@ export default function SettingsPage() {
                 ref={shopTabRef}
               />
             )}
+            {activeTab === "trade" && !isDemo && (
+              <SettingsTradeTab
+                onToast={(msg, type) =>
+                  type === "error" ? toast.error(msg) : toast.success(msg)
+                }
+              />
+            )}
             {activeTab === "notifications" && (
               <SettingsNotificationsTab
                 onEditTemplate={(tpl) => setEditingTemplate(tpl)}
               />
             )}
             {activeTab === "users" && !isDemo && (
-              <SettingsUsersTab
-                onAddUser={() => setShowAddUserModal(true)}
-                onEditUser={(id) => navigate(`/profile/${id}`)}
-                onResetPassword={(id, username) => {
-                  setResetTarget({ id, username });
-                  setShowResetModal(true);
-                }}
-              />
+              <>
+                <SettingsUsersTab
+                  onAddUser={() => setShowAddUserModal(true)}
+                  onEditUser={(id) => navigate(`/profile/${id}`)}
+                  onResetPassword={(id, username) => {
+                    setResetTarget({ id, username });
+                    setShowResetModal(true);
+                  }}
+                />
+                {/* Modo só-ponto: o separador IA não existe — a supervisão
+                    dos tokens MCP (que leem o ponto) fica aqui. */}
+                {isPontoOnly && (
+                  <div className="mt-6">
+                    <SettingsMcpAdminSection />
+                  </div>
+                )}
+              </>
             )}
             {activeTab === "data" && !isDemo && <SettingsDataTab />}
           </div>

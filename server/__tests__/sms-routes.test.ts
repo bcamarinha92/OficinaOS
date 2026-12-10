@@ -9,7 +9,6 @@ const mocks = vi.hoisted(() => ({
   decryptSmsConfig: vi.fn(),
   getSmsSettings: vi.fn(),
   handleInboundSms: vi.fn(),
-  registerSmsWebhook: vi.fn(),
   sendSms: vi.fn(),
   upsertSmsSettings: vi.fn(),
 }));
@@ -18,7 +17,6 @@ vi.mock("../services/sms.service.js", () => ({
   checkSmsGateway: mocks.checkSmsGateway,
   decryptSmsConfig: mocks.decryptSmsConfig,
   handleInboundSms: mocks.handleInboundSms,
-  registerSmsWebhook: mocks.registerSmsWebhook,
   sendSms: mocks.sendSms,
 }));
 
@@ -67,6 +65,7 @@ vi.mock("../repositories/settings.repository.js", () => ({
 
 const SMS_ROW = {
   cloudEntitlements: ["sms"],
+  cloudSyncedAt: new Date(),
   smsEnabled: true,
   smsGatewayPasswordEncrypted: "v1:enc",
   smsGatewayUrl: "http://192.168.1.50:8080",
@@ -75,7 +74,30 @@ const SMS_ROW = {
 };
 
 function fakePrisma(row: Record<string, unknown> = SMS_ROW) {
-  return {
+  const prisma = {
+    // O remetente dos testes é +351912345678 — o match real de
+    // revokeConsentForPhone filtra por sufixo; devolver esta ficha
+    // faz-a casar como na BD.
+    $queryRaw: vi.fn(async () => [
+      { id: "c1", name: "Ana", phone: "+351912345678" },
+    ]),
+    $executeRaw: vi.fn(async () => 1),
+    $transaction: vi.fn(),
+    botAiReplySequence: {
+      create: vi.fn(async () => ({})),
+      deleteMany: vi.fn(async () => ({})),
+      findMany: vi.fn(async () => []),
+      updateMany: vi.fn(async () => ({ count: 0 })),
+    },
+    botAiReplySequenceMessage: {
+      deleteMany: vi.fn(async () => ({})),
+    },
+    botInboundReceipt: {
+      upsert: vi.fn(async () => ({})),
+    },
+    customer: {
+      update: vi.fn(async () => ({})),
+    },
     shopSettings: {
       findUnique: vi.fn(async () => ({ ...row })),
       upsert: vi.fn(
@@ -87,6 +109,10 @@ function fakePrisma(row: Record<string, unknown> = SMS_ROW) {
       ),
     },
   };
+  prisma.$transaction = vi.fn(
+    async (fn: (tx: typeof prisma) => unknown) => await fn(prisma)
+  );
+  return prisma;
 }
 
 function buildApp(
@@ -130,7 +156,7 @@ beforeEach(() => {
 });
 
 describe("PUT /api/settings/sms", () => {
-  it("enables when the sms module is granted", async () => {
+  it("enables the local gateway (Pro — módulo sms)", async () => {
     mocks.getSmsSettings.mockResolvedValue({ enabled: true });
     mocks.decryptSmsConfig.mockReturnValue(null);
     const app = buildApp(fakePrisma());
@@ -148,7 +174,8 @@ describe("PUT /api/settings/sms", () => {
     expect(mocks.upsertSmsSettings).toHaveBeenCalled();
   });
 
-  it("rejects enabling without the sms entitlement", async () => {
+  it("fork hdt: saves the LAN gateway without the sms entitlement", async () => {
+    mocks.getSmsSettings.mockResolvedValue({ enabled: true });
     const app = buildApp(fakePrisma({ ...SMS_ROW, cloudEntitlements: [] }));
     const res = await app.inject({
       method: "PUT",
@@ -160,31 +187,17 @@ describe("PUT /api/settings/sms", () => {
       },
       url: "/api/settings/sms",
     });
-    expect(res.statusCode).toBe(402);
-    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
-    expect(mocks.upsertSmsSettings).not.toHaveBeenCalled();
-  });
-
-  it("accepts disabling even without the entitlement", async () => {
-    mocks.getSmsSettings.mockResolvedValue({ enabled: false });
-    const app = buildApp(fakePrisma({ ...SMS_ROW, cloudEntitlements: [] }));
-    const res = await app.inject({
-      method: "PUT",
-      payload: { enabled: false },
-      url: "/api/settings/sms",
-    });
     expect(res.statusCode).toBe(200);
     expect(mocks.upsertSmsSettings).toHaveBeenCalled();
   });
 
-  it("registers the gateway webhook when saving config", async () => {
+  it("does not register any inbound webhook when saving", async () => {
     mocks.getSmsSettings.mockResolvedValue({ enabled: true });
     mocks.decryptSmsConfig.mockReturnValue({
       password: "p",
       url: "http://192.168.1.50:8080",
       user: "sms",
     });
-    mocks.registerSmsWebhook.mockResolvedValue({ success: true });
     const app = buildApp(fakePrisma());
     const res = await app.inject({
       headers: { host: "192.168.1.10:4000" },
@@ -197,38 +210,26 @@ describe("PUT /api/settings/sms", () => {
       url: "/api/settings/sms",
     });
     expect(res.statusCode).toBe(200);
-    expect(res.json().webhookRegistered).toBe(true);
-    const hookArgs = mocks.registerSmsWebhook.mock.calls[0];
-    expect(hookArgs?.[1]).toBe(
-      "http://192.168.1.10:4000/api/public/sms/inbound/tok-abc"
-    );
-  });
-
-  it("keeps saved settings when the gateway is unreachable", async () => {
-    mocks.getSmsSettings.mockResolvedValue({ enabled: true });
-    mocks.decryptSmsConfig.mockReturnValue(null);
-    const app = buildApp(fakePrisma());
-    const res = await app.inject({
-      method: "PUT",
-      payload: { enabled: true },
-      url: "/api/settings/sms",
-    });
-    expect(res.statusCode).toBe(200);
-    expect(res.json().webhookRegistered).toBe(false);
+    expect(res.json().webhookRegistered).toBeUndefined();
   });
 });
 
 describe("POST /api/settings/sms/test", () => {
-  it("rejects the test send without the sms entitlement", async () => {
+  it("fork hdt: sends the test SMS without the sms entitlement", async () => {
+    mocks.decryptSmsConfig.mockReturnValue({
+      password: "p",
+      url: "http://192.168.1.50:8080",
+      user: "sms",
+    });
+    mocks.sendSms.mockResolvedValue({ success: true });
     const app = buildApp(fakePrisma({ ...SMS_ROW, cloudEntitlements: [] }));
     const res = await app.inject({
       method: "POST",
       payload: { phone: "912345678" },
       url: "/api/settings/sms/test",
     });
-    expect(res.statusCode).toBe(402);
-    expect(res.json().code).toBe("CLOUD_MODULE_REQUIRED");
-    expect(mocks.sendSms).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(200);
+    expect(mocks.sendSms).toHaveBeenCalled();
   });
 
   it("fails cleanly when the gateway is not configured", async () => {
@@ -302,7 +303,7 @@ describe("POST /api/public/sms/inbound/:token", () => {
     expect(res.statusCode).toBe(404);
   });
 
-  it("dispatches sms:received payloads to the inbound handler", async () => {
+  it("dispatches sms:received payloads to the inbound handler (Pro)", async () => {
     const app = buildApp(fakePrisma());
     const res = await app.inject({
       method: "POST",
@@ -317,6 +318,53 @@ describe("POST /api/public/sms/inbound/:token", () => {
       "+351912345678",
       "estado?"
     );
+  });
+
+  it("fork hdt: no free mode — inbound is processed without the entitlement", async () => {
+    // O "sms" está sempre ativo: o inbound segue para handleInboundSms
+    // (que trata também o PARAR/STOP).
+    const prisma = fakePrisma({ ...SMS_ROW, cloudEntitlements: [] });
+    const app = buildApp(prisma);
+    const res = await app.inject({
+      method: "POST",
+      payload: inboundPayload,
+      url: "/api/public/sms/inbound/tok-abc",
+    });
+    expect(res.statusCode).toBe(200);
+    expect(mocks.handleInboundSms).toHaveBeenCalled();
+  });
+
+  it("Pro: PARAR com revogação incompleta falha o webhook para reentrega", async () => {
+    mocks.handleInboundSms.mockResolvedValueOnce(true);
+    const app = buildApp(fakePrisma());
+    const res = await app.inject({
+      method: "POST",
+      payload: {
+        ...inboundPayload,
+        payload: { ...inboundPayload.payload, message: "PARAR" },
+      },
+      url: "/api/public/sms/inbound/tok-abc",
+    });
+    expect(res.statusCode).toBe(500);
+    expect(mocks.handleInboundSms).toHaveBeenCalledTimes(1);
+  });
+
+  it("free mode: texto com «parar» embutido não revoga (exact-match)", async () => {
+    const prisma = fakePrisma({ ...SMS_ROW, cloudEntitlements: [] });
+    const app = buildApp(prisma);
+    const res = await app.inject({
+      method: "POST",
+      payload: {
+        ...inboundPayload,
+        payload: {
+          ...inboundPayload.payload,
+          message: "quero parar a reparação",
+        },
+      },
+      url: "/api/public/sms/inbound/tok-abc",
+    });
+    expect(res.statusCode).toBe(200);
+    expect(prisma.customer.update).not.toHaveBeenCalled();
   });
 
   it("ignores non-received events", async () => {

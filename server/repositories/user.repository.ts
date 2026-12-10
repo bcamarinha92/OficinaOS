@@ -16,6 +16,17 @@ export const USER_SELECT: UserSelect = {
   isActive: true,
   mustChangePassword: true,
   image: true,
+  // Livro de ponto — campos do funcionário expostos no GET (gestão no
+  // painel Pro); USER_SELECT_MINIMAL (pickers de técnico) fica sem eles.
+  phoneE164: true,
+  pontoEnabled: true,
+  externalWork: true,
+  pontoSmsAllowed: true,
+  pontoScheduleExempt: true,
+  pontoScheduleStart: true,
+  pontoScheduleEnd: true,
+  pontoTeleworkDays: true,
+  laborCostPerHour: true,
   createdAt: true,
 };
 
@@ -37,6 +48,32 @@ export const USER_SELECT_NO_IMAGE: UserSelect = {
   role: true,
   isActive: true,
   mustChangePassword: true,
+  phoneE164: true,
+  pontoEnabled: true,
+  externalWork: true,
+  pontoSmsAllowed: true,
+  pontoScheduleExempt: true,
+  pontoScheduleStart: true,
+  pontoScheduleEnd: true,
+  pontoTeleworkDays: true,
+  laborCostPerHour: true,
+  createdAt: true,
+};
+
+// USER_SELECT sem os campos do livro de ponto — GET /users/:id é
+// alcançável por TECHNICIAN/FRONT_DESK (user:get) e telefone, horário e
+// flags de ponto são dados laborais reservados ao OWNER. Tal como
+// USER_SELECT_MINIMAL, é a projeção "segura" para não-proprietários.
+export const USER_SELECT_NO_PONTO: UserSelect = {
+  id: true,
+  username: true,
+  name: true,
+  email: true,
+  role: true,
+  isActive: true,
+  mustChangePassword: true,
+  image: true,
+  laborCostPerHour: true,
   createdAt: true,
 };
 

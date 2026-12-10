@@ -3,6 +3,7 @@ import { betterAuth } from "better-auth";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { username } from "better-auth/plugins";
 import { PrismaClient } from "../generated/client";
+import { metaSafeConditionals } from "../server/services/whatsapp-templates.service.js";
 
 const adapter = new PrismaPg({
   connectionString: process.env.DATABASE_URL,
@@ -126,6 +127,8 @@ const LEGACY_EN_TEMPLATE_BODIES: Record<string, string> = {
   "job_cancelled:IN_APP":
     "Job cancelled{{if jobCode}} — {{jobCode}}{{endif}}{{if customerName}} for {{customerName}}{{endif}}",
   "job_overdue:IN_APP": "Job overdue{{if jobCode}} — {{jobCode}}{{endif}}",
+  "job_done_reminder:IN_APP":
+    "Pickup reminder sent to {{customerName}}{{if jobCode}} — {{jobCode}}{{endif}}",
   "warranty_return_created:IN_APP":
     "Warranty return created{{if jobCode}} — {{jobCode}}{{endif}}",
   "part_low_stock:IN_APP":
@@ -156,10 +159,55 @@ const LEGACY_EN_TEMPLATE_BODIES: Record<string, string> = {
     "Hello {{customerName}}, the estimate for your repair {{jobCode}} is ready: {{quoteAmount}} {{currency}}.{{if trackingUrl}}\nReview and approve it here: {{trackingUrl}}{{endif}}{{if shopName}} — {{shopName}}{{endif}}",
   "job_overdue:WHATSAPP":
     "Hello {{customerName}}, your repair {{jobCode}} is taking longer than expected. Our team is on it and we will update you shortly.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nTrack it here: {{trackingUrl}}{{endif}}",
+  "job_done_reminder:WHATSAPP":
+    "Hello {{customerName}}, your repair {{jobCode}} has been ready for pickup for a few days — please come collect it when convenient.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nTrack it here: {{trackingUrl}}{{endif}}",
   "warranty_return_created:WHATSAPP":
     "Hello {{customerName}}, we have registered a warranty return for your device {{jobCode}}. We will inspect it and keep you updated.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nTrack it here: {{trackingUrl}}{{endif}}",
   "part_low_stock:WHATSAPP":
     "Low stock alert: {{partName}} is down to {{partQuantity}} units (reorder level: {{partReorderLevel}}).{{if shopName}} — {{shopName}}{{endif}}",
+  "signature_link:IN_APP":
+    "Signature link sent to {{customerName}}{{if jobCode}} — {{jobCode}}{{endif}}",
+  "signature_link:WHATSAPP":
+    "Hello {{customerName}}, please review and sign {{docLabel}}{{if jobCode}} for repair {{jobCode}}{{endif}}: {{signUrl}} (valid for {{ttlMinutes}} min).{{if shopName}} — {{shopName}}{{endif}}",
+};
+
+/**
+ * PT-PT bodies seeded before the Meta-compatibility fix — the trailing
+ * conditional blocks closed in a bare variable, which the Meta rejects
+ * ("body can't end in a parameter"). Only WHATSAPP keys: IN_APP bodies
+ * were unchanged and the current PT body is the target. A row still
+ * holding one of these byte-for-byte is an untouched default — the seed
+ * upgrades it to the corrected body; shop edits never match.
+ */
+const LEGACY_PT_TEMPLATE_BODIES: Record<string, string> = {
+  "job_created:WHATSAPP":
+    "Olá {{customerName}}, a sua reparação {{jobCode}} foi registada. Vamos mantê-lo informado em cada passo.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "job_done:WHATSAPP":
+    "Boas notícias, {{customerName}}! O seu aparelho {{jobCode}} está reparado e pronto a levantar.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "job_in_repair:WHATSAPP":
+    "Olá {{customerName}}, o seu aparelho {{jobCode}} já está em reparação.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "job_waiting_parts:WHATSAPP":
+    "Olá {{customerName}}, o seu aparelho {{jobCode}} está a aguardar peças. Avisamos assim que chegarem.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "job_delivered:WHATSAPP":
+    "Olá {{customerName}}, o seu aparelho {{jobCode}} foi entregue. Obrigado pela confiança!{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nRecibo e garantia: {{trackingUrl}}{{endif}}{{if reviewUrl}}\nFicou satisfeito com a reparação? Uma avaliação rápida ajuda-nos muito: {{reviewUrl}}{{endif}}",
+  "job_on_hold:WHATSAPP":
+    "Olá {{customerName}}, a reparação do seu aparelho {{jobCode}} está em pausa. Por favor contacte-nos para mais detalhes.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "job_returned:WHATSAPP":
+    "Olá {{customerName}}, o seu aparelho {{jobCode}} foi devolvido.{{if shopName}} — {{shopName}}{{endif}}",
+  "job_cancelled:WHATSAPP":
+    "Olá {{customerName}}, a sua reparação {{jobCode}} foi cancelada.{{if shopName}} — {{shopName}}{{endif}}",
+  "quote_sent:WHATSAPP":
+    "Olá {{customerName}}, o orçamento da sua reparação {{jobCode}} está pronto: {{quoteAmount}} {{currency}}.{{if trackingUrl}}\nConsulte e aprove aqui: {{trackingUrl}}{{endif}}{{if shopName}} — {{shopName}}{{endif}}",
+  "job_overdue:WHATSAPP":
+    "Olá {{customerName}}, a sua reparação {{jobCode}} está a demorar mais do que o previsto. A nossa equipa está a tratar do assunto e daremos notícias em breve.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "job_done_reminder:WHATSAPP":
+    "Olá {{customerName}}, a sua reparação {{jobCode}} está pronta a levantar há alguns dias — passe na loja quando lhe for conveniente.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "warranty_return_created:WHATSAPP":
+    "Olá {{customerName}}, registámos uma devolução em garantia para o seu aparelho {{jobCode}}. Vamos analisá-lo e manteremos o contacto.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+  "part_low_stock:WHATSAPP":
+    "Alerta de stock baixo: {{partName}} tem apenas {{partQuantity}} unidades (nível de encomenda: {{partReorderLevel}}).{{if shopName}} — {{shopName}}{{endif}}",
+  "signature_link:WHATSAPP":
+    "Olá {{customerName}}, por favor reveja e assine {{docLabel}}{{if jobCode}} da reparação {{jobCode}}{{endif}}: {{signUrl}} (válido durante {{ttlMinutes}} min).{{if shopName}} — {{shopName}}{{endif}}",
 };
 
 // Default templates in PT-PT (the product's primary market). The SMS
@@ -221,6 +269,22 @@ async function seedNotificationTemplates() {
       isDefault: true,
     },
     {
+      name: "job_done_reminder",
+      channel: "IN_APP" as const,
+      body: "Lembrete de levantamento enviado a {{customerName}}{{if jobCode}} — {{jobCode}}{{endif}}",
+      isDefault: true,
+    },
+    {
+      // Uncollected-repair nudge ("come pick it up"). The pickup-reminder
+      // scheduler sends this to the customer's WhatsApp after the job has
+      // sat DONE for days; consent gating is handled by the dispatch
+      // pipeline like every other automatic event.
+      name: "job_done_reminder",
+      channel: "WHATSAPP" as const,
+      body: "Olá {{customerName}}, a sua reparação {{jobCode}} está pronta a levantar há alguns dias — passe na loja quando lhe for conveniente.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
+      isDefault: true,
+    },
+    {
       name: "warranty_return_created",
       channel: "IN_APP" as const,
       body: "Devolução em garantia registada{{if jobCode}} — {{jobCode}}{{endif}}",
@@ -259,49 +323,49 @@ async function seedNotificationTemplates() {
       // or render as an empty gap.
       name: "job_created",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, a sua reparação {{jobCode}} foi registada. Vamos mantê-lo informado em cada passo.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+      body: "Olá {{customerName}}, a sua reparação {{jobCode}} foi registada. Vamos mantê-lo informado em cada passo.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
       isDefault: true,
     },
     {
       name: "job_done",
       channel: "WHATSAPP" as const,
-      body: "Boas notícias, {{customerName}}! O seu aparelho {{jobCode}} está reparado e pronto a levantar.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+      body: "Boas notícias, {{customerName}}! O seu aparelho {{jobCode}} está reparado e pronto a levantar.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
       isDefault: true,
     },
     {
       name: "job_in_repair",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} já está em reparação.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} já está em reparação.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
       isDefault: true,
     },
     {
       name: "job_waiting_parts",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} está a aguardar peças. Avisamos assim que chegarem.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} está a aguardar peças. Avisamos assim que chegarem.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
       isDefault: true,
     },
     {
       name: "job_delivered",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} foi entregue. Obrigado pela confiança!{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nRecibo e garantia: {{trackingUrl}}{{endif}}{{if reviewUrl}}\nFicou satisfeito com a reparação? Uma avaliação rápida ajuda-nos muito: {{reviewUrl}}{{endif}}",
+      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} foi entregue. Obrigado pela confiança!{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nRecibo e garantia: {{trackingUrl}}.{{endif}}{{if reviewUrl}}\nFicou satisfeito com a reparação? Uma avaliação rápida ajuda-nos muito: {{reviewUrl}}.{{endif}}",
       isDefault: true,
     },
     {
       name: "job_on_hold",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, a reparação do seu aparelho {{jobCode}} está em pausa. Por favor contacte-nos para mais detalhes.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+      body: "Olá {{customerName}}, a reparação do seu aparelho {{jobCode}} está em pausa. Por favor contacte-nos para mais detalhes.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
       isDefault: true,
     },
     {
       name: "job_returned",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} foi devolvido.{{if shopName}} — {{shopName}}{{endif}}",
+      body: "Olá {{customerName}}, o seu aparelho {{jobCode}} foi devolvido.{{if shopName}} — {{shopName}}.{{endif}}",
       isDefault: true,
     },
     {
       name: "job_cancelled",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, a sua reparação {{jobCode}} foi cancelada.{{if shopName}} — {{shopName}}{{endif}}",
+      body: "Olá {{customerName}}, a sua reparação {{jobCode}} foi cancelada.{{if shopName}} — {{shopName}}.{{endif}}",
       isDefault: true,
     },
     {
@@ -310,7 +374,7 @@ async function seedNotificationTemplates() {
       // a public base URL; currency is injected centrally.
       name: "quote_sent",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, o orçamento da sua reparação {{jobCode}} está pronto: {{quoteAmount}} {{currency}}.{{if trackingUrl}}\nConsulte e aprove aqui: {{trackingUrl}}{{endif}}{{if shopName}} — {{shopName}}{{endif}}",
+      body: "Olá {{customerName}}, o orçamento da sua reparação {{jobCode}} está pronto: {{quoteAmount}} {{currency}}.{{if trackingUrl}}\nConsulte e aprove aqui: {{trackingUrl}}.{{endif}}{{if shopName}} — {{shopName}}.{{endif}}",
       isDefault: true,
     },
     {
@@ -319,7 +383,7 @@ async function seedNotificationTemplates() {
       // the dispatch pipeline.
       name: "job_overdue",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, a sua reparação {{jobCode}} está a demorar mais do que o previsto. A nossa equipa está a tratar do assunto e daremos notícias em breve.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+      body: "Olá {{customerName}}, a sua reparação {{jobCode}} está a demorar mais do que o previsto. A nossa equipa está a tratar do assunto e daremos notícias em breve.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
       isDefault: true,
     },
     {
@@ -329,7 +393,7 @@ async function seedNotificationTemplates() {
       // optional and rendered via {{if}} (see above).
       name: "warranty_return_created",
       channel: "WHATSAPP" as const,
-      body: "Olá {{customerName}}, registámos uma devolução em garantia para o seu aparelho {{jobCode}}. Vamos analisá-lo e manteremos o contacto.{{if shopName}} — {{shopName}}{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}{{endif}}",
+      body: "Olá {{customerName}}, registámos uma devolução em garantia para o seu aparelho {{jobCode}}. Vamos analisá-lo e manteremos o contacto.{{if shopName}} — {{shopName}}.{{endif}}{{if trackingUrl}}\nAcompanhe aqui: {{trackingUrl}}.{{endif}}",
       isDefault: true,
     },
     {
@@ -340,7 +404,41 @@ async function seedNotificationTemplates() {
       // the notify context; the rendered vars stay consistent today.
       name: "part_low_stock",
       channel: "WHATSAPP" as const,
-      body: "Alerta de stock baixo: {{partName}} tem apenas {{partQuantity}} unidades (nível de encomenda: {{partReorderLevel}}).{{if shopName}} — {{shopName}}{{endif}}",
+      body: "Alerta de stock baixo: {{partName}} tem apenas {{partQuantity}} unidades (nível de encomenda: {{partReorderLevel}}).{{if shopName}} — {{shopName}}.{{endif}}",
+      isDefault: true,
+    },
+    {
+      // Staff-initiated signing link (intake ficha or loaner term) — the
+      // docLabel var is localized server-side from the frozen document.
+      name: "signature_link",
+      channel: "IN_APP" as const,
+      body: "Link de assinatura enviado a {{customerName}}{{if jobCode}} — {{jobCode}}{{endif}}",
+      isDefault: true,
+    },
+    {
+      name: "signature_link",
+      channel: "WHATSAPP" as const,
+      body: "Olá {{customerName}}, por favor reveja e assine {{docLabel}}{{if jobCode}} da reparação {{jobCode}}{{endif}}: {{signUrl}} (válido durante {{ttlMinutes}} min).{{if shopName}} — {{shopName}}.{{endif}}",
+      isDefault: true,
+    },
+    {
+      // Livro de ponto (Pro "ponto") — lembrete de saída business-initiated
+      // ao funcionário. Sai como template Meta aprovado (fora da janela de
+      // 24 h); {{exitTime}} é a hora configurada em pontoExitReminderTime.
+      // O lembrete em si é enviado diretamente pelo scheduler do ponto —
+      // não passa pelo notify()/outbox (o destinatário é staff, não cliente).
+      name: "ponto_lembrete",
+      channel: "WHATSAPP" as const,
+      body: "OficinaOS: ainda não tem saída registada. Saiu às {{exitTime}}? Responda SIM ou indique a hora.",
+      isDefault: true,
+    },
+    {
+      // Livro de ponto — alerta ao gestor quando o funcionário não
+      // respondeu ao lembrete de saída (>60 min sem correção). IN_APP
+      // apenas: chega pela central de notificações + websocket.
+      name: "ponto_saida_pendente",
+      channel: "IN_APP" as const,
+      body: "Livro de ponto: {{workerName}} não confirmou a saída das {{exitTime}} — registo presumido por validar.",
       isDefault: true,
     },
   ];
@@ -354,14 +452,24 @@ async function seedNotificationTemplates() {
       await prisma.notificationTemplate.create({ data: tmpl });
       continue;
     }
-    // Earlier releases seeded these defaults in English. Upgrade a row only
-    // while it still holds that untouched English body — a shop's own edits
-    // are never overwritten.
-    if (
-      existing.body !== tmpl.body &&
-      existing.body ===
-        LEGACY_EN_TEMPLATE_BODIES[`${tmpl.name}:${tmpl.channel}`]
-    ) {
+    // Earlier releases seeded these defaults in English, and the PT-PT
+    // WhatsApp bodies once closed their trailing conditional blocks in a
+    // bare variable — a shape Meta rejects ("body can't end in a
+    // parameter"). Upgrade a row only while it still holds an untouched
+    // default: an old EN/PT literal or its migration-fixed variant
+    // (metaSafeConditionals inserts "." inside the trailing endif — the
+    // DB migration produces exactly that for rows already installed).
+    // A shop's own edits never match and are never overwritten.
+    const key0 = `${tmpl.name}:${tmpl.channel}`;
+    const untouched = [
+      LEGACY_EN_TEMPLATE_BODIES[key0],
+      LEGACY_PT_TEMPLATE_BODIES[key0],
+    ].some(
+      (b) =>
+        b !== undefined &&
+        (existing.body === b || existing.body === metaSafeConditionals(b))
+    );
+    if (existing.body !== tmpl.body && untouched) {
       await prisma.notificationTemplate.update({
         where: { name_channel: key },
         data: { body: tmpl.body },
@@ -403,52 +511,50 @@ async function seedAgentDefinitions() {
   console.log("Agent definitions seeded.");
 }
 
-async function seedDevices() {
-  const brands = [
-    {
-      name: "Apple",
-      models: [
-        "iPhone 14",
-        "iPhone 15",
-        "iPhone 16",
-        "iPhone 16 Pro Max",
-        "iPhone SE",
-      ],
-    },
-    {
-      name: "Samsung",
-      models: [
-        "Galaxy S24",
-        "Galaxy A54",
-        "Galaxy A34",
-        "Galaxy Z Flip5",
-        "Galaxy M14",
-      ],
-    },
-    { name: "Huawei", models: ["P40", "Nova 11", "Y9 Prime", "Mate 40"] },
-    {
-      name: "Xiaomi",
-      models: ["Redmi 13", "Redmi Note 13 Pro", "Poco X6", "14"],
-    },
-    { name: "Oppo", models: ["Reno 10", "A78", "Find X5", "A58"] },
-    { name: "Vivo", models: ["V29", "X100", "Y36", "V30"] },
-    { name: "OnePlus", models: ["Nord CE 3", "12", "11", "Nord 3"] },
-    { name: "Google", models: ["Pixel 8", "Pixel 7a", "Pixel 8 Pro"] },
-  ];
+const deviceCatalog = (
+  await import("../shared/device-catalog.json", { with: { type: "json" } })
+).default as {
+  brands: { models: { category: string; model: string }[]; name: string }[];
+};
 
-  for (const { name, models } of brands) {
-    const brand = await prisma.brand.upsert({
-      where: { name },
-      update: {},
-      create: { name },
+async function seedDevices() {
+  // Case-insensitive brand matching — see device-catalog.service.ts: older
+  // seeds created "Vivo" while the catalog says "vivo".
+  const existingBrands = await prisma.brand.findMany({
+    select: { id: true, name: true },
+  });
+  const brandsByLower = new Map(
+    existingBrands.map((b) => [b.name.toLowerCase(), b])
+  );
+  for (const { name, models } of deviceCatalog.brands) {
+    let brand = brandsByLower.get(name.toLowerCase());
+    if (!brand) {
+      brand = await prisma.brand.create({ data: { name } });
+      brandsByLower.set(name.toLowerCase(), brand);
+    }
+    const existing = await prisma.device.findMany({
+      select: { category: true, id: true, model: true },
+      where: { brandId: brand.id },
     });
-    for (const model of models) {
-      await prisma.device.upsert({
-        where: { brandId_model: { brandId: brand.id, model } },
-        // Backfill category on seed rows created before the field existed.
-        update: { category: "phone" },
-        create: { brandId: brand.id, model, category: "phone" },
-      });
+    const byModel = new Map(existing.map((d) => [d.model, d]));
+    const toCreate: {
+      brandId: string;
+      category: string;
+      model: string;
+    }[] = [];
+    for (const { category, model } of models) {
+      const ex = byModel.get(model);
+      if (!ex) {
+        toCreate.push({ brandId: brand.id, category, model });
+      } else if (ex.category !== category) {
+        await prisma.device.update({
+          data: { category },
+          where: { id: ex.id },
+        });
+      }
+    }
+    if (toCreate.length > 0) {
+      await prisma.device.createMany({ data: toCreate });
     }
   }
   console.log("Device brands and models seeded.");

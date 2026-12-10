@@ -7,6 +7,10 @@ export const ERRORS = {
   // ── Auth ───────────────────────────────────────────────────────────────
   UNAUTHORIZED: { status: 401, message: "errors.unauthorized" },
   FORBIDDEN: { status: 403, message: "errors.forbidden" },
+  CUSTOMER_PERSONAL_FIELDS_FORBIDDEN: {
+    status: 403,
+    message: "errors.customer_personal_fields_forbidden",
+  },
   ACCOUNT_DISABLED: { status: 403, message: "errors.account_disabled" },
   ACCOUNT_LOCKED: { status: 423, message: "errors.account_locked" },
   FORBIDDEN_STATUS_TRANSITION: {
@@ -88,6 +92,26 @@ export const ERRORS = {
 
   // ── Conflict ───────────────────────────────────────────────────────────
   CONFLICT: { status: 409, message: "errors.conflict" },
+  IMPORT_PREVIEW_STALE: {
+    status: 409,
+    message: "errors.import_preview_stale",
+  },
+  MERGE_PREVIEW_STALE: {
+    status: 409,
+    message: "errors.merge_preview_stale",
+  },
+  IMPORT_WRITE_FAILED: {
+    status: 409,
+    message: "errors.import_write_failed",
+  },
+  IMPORT_UNDO_NEWER_FIRST: {
+    status: 409,
+    message: "errors.import_undo_newer_first",
+  },
+  IMPORT_UNDO_EXPIRED: {
+    status: 409,
+    message: "errors.import_undo_expired",
+  },
   DUPLICATE_BRAND: { status: 409, message: "errors.duplicate_brand" },
   DUPLICATE_CUSTOMER_PHONE: {
     status: 409,
@@ -147,12 +171,15 @@ export const ERRORS = {
   NO_SHOP_PHONE: { status: 400, message: "errors.no_shop_phone" },
   SMS_NOT_CONFIGURED: { status: 400, message: "errors.sms_not_configured" },
   SMS_SEND_FAILED: { status: 502, message: "errors.sms_send_failed" },
-  SMS_WEBHOOK_FAILED: { status: 502, message: "errors.sms_webhook_failed" },
   JOB_CODE_OVERFLOW: { status: 500, message: "errors.job_code_overflow" },
   OUTBOX_NOT_QUEUED: { status: 409, message: "errors.outbox_not_queued" },
   CASH_SESSION_ALREADY_CLOSED: {
     status: 409,
     message: "errors.cash_session_already_closed",
+  },
+  CASH_SESSION_TODAY: {
+    status: 409,
+    message: "errors.cash_session_today",
   },
   CASH_SESSION_NOT_CLOSED: {
     status: 409,
@@ -167,6 +194,10 @@ export const ERRORS = {
     message: "errors.feedback_not_configured",
   },
   FEEDBACK_FAILED: { status: 502, message: "errors.feedback_failed" },
+  UPDATE_CONFIRMATION_UNAVAILABLE: {
+    status: 503,
+    message: "errors.update_confirmation_unavailable",
+  },
 
   // ── Quotes ─────────────────────────────────────────────────────────────
   QUOTE_NOT_FOUND: { status: 404, message: "errors.quote_not_found" },
@@ -178,6 +209,10 @@ export const ERRORS = {
 
   // ── Server ─────────────────────────────────────────────────────────────
   INTERNAL_ERROR: { status: 500, message: "errors.internal_error" },
+  ENCRYPTED_PAYLOAD_INVALID: {
+    status: 500,
+    message: "errors.encrypted_payload_invalid",
+  },
 
   // ── Returns ────────────────────────────────────────────────────────────
   RETURN_CLAIM_NOT_FOUND: {
@@ -222,6 +257,10 @@ export const ERRORS = {
   CLOUD_UNREACHABLE: { status: 502, message: "errors.cloud_unreachable" },
   CLOUD_NOT_PAIRED: { status: 400, message: "errors.cloud_not_paired" },
   CLOUD_INVALID_CODE: { status: 400, message: "errors.cloud_invalid_code" },
+  CLOUD_INVALID_CREDENTIALS: {
+    status: 400,
+    message: "errors.cloud_invalid_credentials",
+  },
   CLOUD_PAIRING_FAILED: {
     status: 502,
     message: "errors.cloud_pairing_failed",
@@ -230,6 +269,14 @@ export const ERRORS = {
     status: 502,
     message: "errors.cloud_token_rejected",
   },
+  CLOUD_REQUEST_FAILED: {
+    status: 502,
+    message: "errors.cloud_request_failed",
+  },
+  CLOUD_STATION_NOT_FOUND: {
+    status: 404,
+    message: "errors.cloud_station_not_found",
+  },
   CLOUD_AI_FAILED: {
     status: 502,
     message: "errors.cloud_ai_failed",
@@ -237,6 +284,63 @@ export const ERRORS = {
   CLOUD_MODULE_REQUIRED: {
     status: 402,
     message: "errors.cloud_module_required",
+  },
+
+  // ── OficinaOS Trade ─────────────────────────────────────────────────────
+  TRADE_UNREACHABLE: { status: 502, message: "errors.trade_unreachable" },
+  TRADE_PAIRING_FAILED: {
+    status: 502,
+    message: "errors.trade_pairing_failed",
+  },
+  TRADE_NOT_LINKED: {
+    status: 409,
+    message: "errors.trade_not_linked",
+  },
+  TRADE_LISTING_FAILED: {
+    status: 502,
+    message: "errors.trade_listing_failed",
+  },
+  TRADE_ACCOUNT_CHANGED: {
+    status: 409,
+    message: "errors.trade_account_changed",
+  },
+  TRADE_IN_NOT_SELLABLE: {
+    status: 409,
+    message: "errors.trade_in_not_sellable",
+  },
+
+  // ── HTTPS na rede local ──────────────────────────────────────────────────
+  LAN_HTTPS_INVALID_CERTIFICATE: {
+    status: 400,
+    message: "errors.lan_https_invalid_certificate",
+  },
+  LAN_HTTPS_KEY_MISMATCH: {
+    status: 400,
+    message: "errors.lan_https_key_mismatch",
+  },
+  LAN_HTTPS_CERTIFICATE_EXPIRED: {
+    status: 400,
+    message: "errors.lan_https_certificate_expired",
+  },
+  LAN_HTTPS_HOSTNAME_REQUIRED: {
+    status: 400,
+    message: "errors.lan_https_hostname_required",
+  },
+  LAN_HTTPS_HOSTNAME_MISMATCH: {
+    status: 400,
+    message: "errors.lan_https_hostname_mismatch",
+  },
+  LAN_HTTPS_PRO_ACTIVE: {
+    status: 409,
+    message: "errors.lan_https_pro_active",
+  },
+  LAN_HTTPS_DELETE_FAILED: {
+    status: 500,
+    message: "errors.lan_https_delete_failed",
+  },
+  LAN_HTTPS_TLS_REQUIRED: {
+    status: 400,
+    message: "errors.lan_https_tls_required",
   },
 
   // ── Intake requests (public pre-check) ───────────────────────────────────
@@ -266,6 +370,38 @@ export const ERRORS = {
     status: 400,
     message: "errors.trade_in_signature_required",
   },
+  TRADE_IN_ID_DOCUMENT_REQUIRED: {
+    status: 400,
+    message: "errors.trade_in_id_document_required",
+  },
+  TRADE_IN_RESALE_PRICE_REQUIRED: {
+    status: 409,
+    message: "errors.trade_in_resale_price_required",
+  },
+  INVENTORY_AT_ROWS_EXCLUDED: {
+    status: 409,
+    message: "errors.inventory_at_rows_excluded",
+  },
+  TRADE_IN_RESALE_PRICE_CHANGED: {
+    status: 409,
+    message: "errors.trade_in_resale_price_changed",
+  },
+  TRADE_IN_DOCUMENT_NOT_FOUND: {
+    status: 404,
+    message: "errors.trade_in_document_not_found",
+  },
+  TRADE_IN_DOCUMENT_UNREADABLE: {
+    status: 422,
+    message: "errors.trade_in_document_unreadable",
+  },
+  PRODUCT_CODE_LOCKED: {
+    status: 409,
+    message: "errors.product_code_locked",
+  },
+  DUPLICATE_PRODUCT_CODE: {
+    status: 409,
+    message: "errors.duplicate_product_code",
+  },
 
   // ── Remote signature sessions (public /sign/:token page) ─────────────────
   SIGNATURE_SESSION_EXPIRED: {
@@ -281,6 +417,40 @@ export const ERRORS = {
   SIGNATURE_STALE: {
     status: 409,
     message: "errors.signature_stale",
+  },
+  // Sending the link by message needs a URL the customer's phone can reach
+  // from outside the shop — a cloud relay or a public APP_URL/tracking base.
+  SIGNATURE_LINK_NO_REMOTE: {
+    status: 400,
+    message: "errors.signature_link_no_remote",
+  },
+  SIGNATURE_LINK_NO_CHANNEL: {
+    status: 400,
+    message: "errors.signature_link_no_channel",
+  },
+
+  // ── Loaner devices (equipamento de empréstimo) ─────────────────────────
+  LOANER_DEVICE_NOT_FOUND: {
+    status: 404,
+    message: "errors.loaner_device_not_found",
+  },
+  LOANER_DEVICE_UNAVAILABLE: {
+    status: 409,
+    message: "errors.loaner_device_unavailable",
+  },
+  LOANER_DEVICE_INACTIVE: {
+    status: 400,
+    message: "errors.loaner_device_inactive",
+  },
+  LOANER_NOT_ACTIVE: {
+    status: 409,
+    message: "errors.loaner_not_active",
+  },
+  // Identity fields (label/brand/model/IMEI) can't be edited while the unit
+  // is out — the printed responsibility term would change under the loan.
+  LOANER_UNIT_ON_LOAN: {
+    status: 409,
+    message: "errors.loaner_unit_on_loan",
   },
 
   // ── Part-request board (procuro-peça, Pro module: market) ──────────────
@@ -303,6 +473,24 @@ export const ERRORS = {
     message: "errors.printer_unreachable",
   },
 
+  // ── Supplier invoices (Pro module: invoicing — QR da AT) ───────────────
+  SUPPLIER_INVOICE_DUPLICATE: {
+    status: 409,
+    message: "errors.supplier_invoice_duplicate",
+  },
+  SUPPLIER_INVOICE_TOTAL_MISMATCH: {
+    status: 409,
+    message: "errors.supplier_invoice_total_mismatch",
+  },
+  SUPPLIER_INVOICE_UNSUPPORTED_DOCUMENT: {
+    status: 400,
+    message: "errors.supplier_invoice_unsupported_document",
+  },
+  SUPPLIER_INVOICE_CANCELLED_DOCUMENT: {
+    status: 400,
+    message: "errors.supplier_invoice_cancelled_document",
+  },
+
   // ── Invoicing (Pro module: invoicing — InvoiceXpress) ──────────────────
   INVOICING_NOT_CONFIGURED: {
     status: 400,
@@ -312,9 +500,86 @@ export const ERRORS = {
     status: 502,
     message: "errors.invoicing_provider_failed",
   },
+  // Resultado desconhecido (timeout/rede): o doc fiscal pode já existir no
+  // provider — o utilizador deve verificar antes de tentar de novo.
+  INVOICING_OUTCOME_UNKNOWN: {
+    status: 502,
+    message: "errors.invoice_outcome_unknown",
+  },
+  // Gravação de credenciais/configuração possivelmente aplicada na Cloud
+  // mas com resposta perdida ou falha local a seguir — o operador tem de
+  // reconciliar o estado efetivo antes de retomar emissões.
+  INVOICING_SAVE_OUTCOME_UNKNOWN: {
+    status: 502,
+    message: "errors.invoicing_save_outcome_unknown",
+  },
   ALREADY_INVOICED: {
     status: 409,
     message: "errors.already_invoiced",
+  },
+  // Emissão com saldo em falta: a FR/FS certifica o valor total — emitir
+  // sem cobrança completa declarava ao fisco dinheiro que não entrou.
+  INVOICE_BALANCE_DUE: {
+    status: 409,
+    message: "errors.invoice_balance_due",
+  },
+  // Alterações financeiras (serviços, peças, preços, pagamentos) numa
+  // reparação/venda já faturada — a correção fiscal é nota de crédito.
+  JOB_INVOICED: {
+    status: 409,
+    message: "errors.job_invoiced",
+  },
+  // Emissão encalhada (crash) a ser confirmada no InvoiceXpress e o
+  // provider não respondeu — a mutação fica bloqueada até ser possível
+  // confirmar se o documento fiscal existe.
+  INVOICE_CONFIRMING: {
+    status: 409,
+    message: "errors.invoice_confirming",
+  },
+  // Rascunho deixado por emissão interrompida — quem não tem permissão
+  // de faturação não o pode concluir/apagar; fica bloqueado até um
+  // utilizador autorizado o resolver no ecrã Faturar.
+  INVOICE_DRAFT_PENDING: {
+    status: 409,
+    message: "errors.invoice_draft_pending",
+  },
+  // Conta ou chave recusadas pelo InvoiceXpress no teste de ligação ao
+  // gravar as definições (401/403/404 do provider).
+  INVOICING_CONNECTION_REJECTED: {
+    status: 400,
+    message: "errors.invoicing_connection_rejected",
+  },
+  // O imposto normal da região fiscal não existe na conta InvoiceXpress —
+  // nada é emitido porque o provider aplicaria o imposto errado.
+  INVOICING_REGION_TAX_MISSING: {
+    status: 400,
+    message: "errors.invoicing_region_tax_missing",
+  },
+  // Nenhum imposto real escolhido para a conta de faturação ligada — a
+  // emissão falha antes de chamar o create do serviço.
+  INVOICING_TAX_NOT_SELECTED: {
+    status: 400,
+    message: "errors.invoicing_tax_not_selected",
+  },
+  MOLONI_NOT_CONFIGURED: {
+    status: 503,
+    message: "errors.moloni_not_configured",
+  },
+  INVOICING_NEEDS_REAUTH: {
+    status: 409,
+    message: "errors.invoicing_needs_reauth",
+  },
+  INVOICING_PENDING_ISSUANCE: {
+    status: 409,
+    message: "errors.invoicing_pending_issuance",
+  },
+  INVOICING_CAPABILITY_UNAVAILABLE: {
+    status: 409,
+    message: "errors.invoicing_capability_unavailable",
+  },
+  INVOICING_DOCUMENT_DRAFT: {
+    status: 409,
+    message: "errors.invoicing_document_draft",
   },
   PASSWORD_CHANGE_REQUIRED: {
     status: 403,

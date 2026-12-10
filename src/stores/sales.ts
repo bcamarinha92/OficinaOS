@@ -11,7 +11,9 @@ export interface CartLine {
   name: string;
   partId?: string;
   quantity: number;
+  seenResalePrice?: number | null;
   stockQuantity: number | null;
+  tradeInId?: string;
   uid: string;
   unitPrice: number;
 }
@@ -38,6 +40,12 @@ interface SalesState {
     unitPrice: number;
     quantity?: number;
   }) => void;
+  addTradeInItem: (item: {
+    tradeInId: string;
+    name: string;
+    seenResalePrice: number | null;
+    unitPrice: number;
+  }) => void;
   cart: CartLine[];
   cartTotal: number;
   checkout: (
@@ -59,8 +67,17 @@ interface SalesState {
   updateQuantity: (index: number, quantity: number) => void;
 }
 
+// Money math in integer cents — float accumulation drifts (0.1 + 0.2 ≠ 0.3)
+// and the payment-mismatch check below must not see phantom cent differences.
+function computeTotalCents(cart: CartLine[]): number {
+  return cart.reduce(
+    (s, l) => s + Math.round(l.unitPrice * 100) * l.quantity,
+    0
+  );
+}
+
 function computeTotal(cart: CartLine[]): number {
-  return cart.reduce((s, l) => s + l.unitPrice * l.quantity, 0);
+  return computeTotalCents(cart) / 100;
 }
 
 export const useSalesStore = create<SalesState>((set) => ({
@@ -119,6 +136,28 @@ export const useSalesStore = create<SalesState>((set) => ({
     });
   },
 
+  addTradeInItem: (item) => {
+    set((state) => {
+      if (state.cart.some((line) => line.tradeInId === item.tradeInId)) {
+        return state;
+      }
+      const cart = [
+        ...state.cart,
+        {
+          category: "OTHER",
+          name: item.name,
+          quantity: 1,
+          seenResalePrice: item.seenResalePrice,
+          stockQuantity: 1,
+          tradeInId: item.tradeInId,
+          uid: nextUid(),
+          unitPrice: item.unitPrice,
+        },
+      ];
+      return { cart, cartTotal: computeTotal(cart) };
+    });
+  },
+
   updateQuantity: (index, quantity) => {
     set((state) => {
       const cart = [...state.cart];
@@ -126,7 +165,9 @@ export const useSalesStore = create<SalesState>((set) => ({
       if (!line) {
         return state;
       }
-      const max = line.stockQuantity ?? Number.MAX_SAFE_INTEGER;
+      const max = line.tradeInId
+        ? 1
+        : (line.stockQuantity ?? Number.MAX_SAFE_INTEGER);
       cart[index] = { ...line, quantity: Math.max(1, Math.min(quantity, max)) };
       return { cart, cartTotal: computeTotal(cart) };
     });
@@ -143,13 +184,19 @@ export const useSalesStore = create<SalesState>((set) => ({
 
   checkout: async (payments) => {
     set({ error: null });
-    const { cart, cartTotal } = useSalesStore.getState();
+    const { cart } = useSalesStore.getState();
     if (cart.length === 0) {
       return Promise.reject(new Error("empty cart"));
     }
     const payload: CreateSaleInput = {
       items: cart.map((l) => ({
         ...(l.partId ? { partId: l.partId } : {}),
+        ...(l.tradeInId
+          ? {
+              seenResalePrice: l.seenResalePrice ?? null,
+              tradeInId: l.tradeInId,
+            }
+          : {}),
         category: l.category as CreateSaleInput["items"][number]["category"],
         name: l.name,
         quantity: l.quantity,
@@ -157,9 +204,11 @@ export const useSalesStore = create<SalesState>((set) => ({
       })),
       payments,
     };
-    if (
-      Math.abs(payments.reduce((s, p) => s + p.amount, 0) - cartTotal) > 0.01
-    ) {
+    const paymentsCents = payments.reduce(
+      (s, p) => s + Math.round(p.amount * 100),
+      0
+    );
+    if (paymentsCents !== computeTotalCents(cart)) {
       return Promise.reject(new Error("payment mismatch"));
     }
     set({ isCheckingOut: true });

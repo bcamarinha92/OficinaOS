@@ -1,5 +1,6 @@
 import type { NotifyChannel } from "@generated/client";
 import type { RoleType } from "@shared/constants/roles.js";
+import { resolveShopTimezone } from "../../shared/timezones";
 import { findCustomerByPhone } from "../repositories/customer.repository.js";
 import {
   createManyAndReturnInAppNotifications,
@@ -10,8 +11,12 @@ import { findShopSettingsUnique } from "../repositories/settings.repository.js";
 import type { DbClient } from "../repositories/types.js";
 import { logger } from "../utils/logger.js";
 import { isModuleEnabled } from "../utils/modules.js";
-import { queueNotification } from "./notification-outbox.service.js";
+import {
+  queueNotification,
+  STAFF_INITIATED_TEMPLATES,
+} from "./notification-outbox.service.js";
 import { renderTemplate } from "./notification-renderer.js";
+import { metaConditionalVars } from "./whatsapp-templates.service.js";
 
 interface NotifyEvent {
   context: {
@@ -20,8 +25,14 @@ interface NotifyEvent {
     recipientPhone?: string;
     [key: string]: string | undefined;
   };
+  /** Hard send deadline — outbox entries past it are cancelled, not sent. */
+  deliverBy?: Date;
   eventId?: string;
   eventName: string;
+  /** Channels this event must not dispatch to (e.g. WhatsApp when the
+   * caller already sent a Meta template directly — freeform text would
+   * be rejected by the Graph API outside the 24h window). */
+  excludeChannels?: NotifyChannel[];
   jobId?: string;
   recipients: {
     role?: RoleType;
@@ -31,6 +42,8 @@ interface NotifyEvent {
 
 interface ChannelHandlerContext {
   jobId?: string;
+  /** Vars de {{if}} garantidas pela config — mantêm-se no template Meta. */
+  metaKeep?: Record<string, boolean>;
   smsEnabled: boolean;
   templateBody: string;
   templateVars: Record<string, string>;
@@ -74,7 +87,13 @@ const inAppHandler: ChannelHandler = {
       return;
     }
 
-    const message = renderTemplate(context.templateBody, context.templateVars);
+    const shopSettings = await findShopSettingsUnique(prisma);
+    const message = renderTemplate(
+      context.templateBody,
+      context.templateVars,
+      "en",
+      resolveShopTimezone(shopSettings)
+    );
 
     const notifications = await createManyAndReturnInAppNotifications(
       prisma,
@@ -126,8 +145,16 @@ const whatsAppHandler: ChannelHandler = {
     }
     // Consent gate at enqueue time: customers who did not opt in never
     // even enter the outbox. The outbox re-checks at send time.
+    // Staff-initiated templates (e.g. the signing link the staff just sent
+    // at the counter) are transactional — the staff click is the consent
+    // context, and the customer may not have a record yet at intake.
     const customer = await findCustomerByPhone(prisma, phone);
-    if (!customer?.whatsappConsent) {
+    if (
+      !(
+        STAFF_INITIATED_TEMPLATES.has(event.eventName) ||
+        customer?.whatsappConsent
+      )
+    ) {
       logger.info(
         `[notify] WHATSAPP handler: no WhatsApp consent for ${phone} on ${event.eventName} — skipping`
       );
@@ -135,7 +162,9 @@ const whatsAppHandler: ChannelHandler = {
     }
     await queueNotification(prisma, {
       channel: "WHATSAPP",
+      deliverBy: event.deliverBy,
       jobId: event.jobId,
+      metaKeep: context.metaKeep,
       recipientPhone: phone,
       templateBody: context.templateBody,
       templateName: event.eventName,
@@ -160,8 +189,15 @@ const smsHandler: ChannelHandler = {
     }
     // Mesmo consent gate do WhatsApp — a flag whatsappConsent é o opt-in
     // do cliente a mensagens automáticas, qualquer que seja o canal.
+    // Templates iniciados pelo staff (link de assinatura) são transacionais
+    // e passam sem opt-in — ver STAFF_INITIATED_TEMPLATES.
     const customer = await findCustomerByPhone(prisma, phone);
-    if (!customer?.whatsappConsent) {
+    if (
+      !(
+        STAFF_INITIATED_TEMPLATES.has(event.eventName) ||
+        customer?.whatsappConsent
+      )
+    ) {
       logger.info(
         `[notify] SMS handler: no messaging consent for ${phone} on ${event.eventName} — skipping`
       );
@@ -169,6 +205,7 @@ const smsHandler: ChannelHandler = {
     }
     await queueNotification(prisma, {
       channel: "SMS",
+      deliverBy: event.deliverBy,
       jobId: event.jobId,
       recipientPhone: phone,
       templateBody: context.templateBody,
@@ -204,15 +241,38 @@ async function resolveShopNotificationConfig(prisma: DbClient): Promise<{
 }> {
   try {
     const shop = await findShopSettingsUnique(prisma);
+    // Decisão 2026-11-23: toda a mensagem é Pro — sem o módulo fresco
+    // ("whatsapp-bot"/"sms") o handler não cria outbox entries, mesmo
+    // com o toggle e o transporte configurados.
+    const waModule = isModuleEnabled(shop, "whatsapp-bot");
+    const smsModule = isModuleEnabled(shop, "sms");
+    if (shop?.whatsappEnabled && !waModule) {
+      logger.info(
+        '[notify] WHATSAPP channel unavailable — module "whatsapp-bot" not entitled; outbound suppressed'
+      );
+    }
+    if (shop?.smsEnabled && !smsModule) {
+      logger.info(
+        '[notify] SMS channel unavailable — module "sms" not entitled; outbound suppressed'
+      );
+    }
     return {
       currency: shop?.currency ?? "EUR",
       reviewUrl: shop?.reviewUrl ?? null,
       shopName: shop?.shopName ?? "",
-      // Módulo Pro "sms": expirado/revogado para os envios mesmo que o
-      // toggle local continue ligado — retoma sozinho quando renova.
-      smsEnabled: Boolean(shop?.smsEnabled) && isModuleEnabled(shop, "sms"),
+      // Com o módulo "sms" a loja envia pela Cloud/device mesmo sem
+      // gateway LAN ligado; sem módulo não há SMS em modo nenhum.
+      // Fork hdt: o "sms" está sempre ativo (LOCALLY_ENABLED_MODULES), por
+      // isso exige-se também um transporte — gateway LAN ligado ou Cloud
+      // emparelhada (o mesmo critério do getSmsConfig do outbox).
+      smsEnabled:
+        smsModule &&
+        Boolean(
+          shop?.smsEnabled ||
+            (shop?.cloudApiUrl && shop?.cloudShopTokenEncrypted)
+        ),
       trackingBaseUrl: shop?.trackingBaseUrl ?? null,
-      whatsappEnabled: shop?.whatsappEnabled ?? false,
+      whatsappEnabled: Boolean(shop?.whatsappEnabled) && waModule,
     };
   } catch (err) {
     // Notifications are best-effort: never block dispatch on a
@@ -313,16 +373,20 @@ export async function notify(
   }
   const inAppBody = resolveInAppBody(templates);
 
-  await HANDLERS.IN_APP.handle(app.prisma, app, event, {
-    jobId: event.jobId,
-    smsEnabled: shop.smsEnabled,
-    templateBody: inAppBody,
-    templateVars,
-    whatsappEnabled: shop.whatsappEnabled,
-  });
+  const excluded = new Set(event.excludeChannels ?? []);
+
+  if (!excluded.has("IN_APP")) {
+    await HANDLERS.IN_APP.handle(app.prisma, app, event, {
+      jobId: event.jobId,
+      smsEnabled: shop.smsEnabled,
+      templateBody: inAppBody,
+      templateVars,
+      whatsappEnabled: shop.whatsappEnabled,
+    });
+  }
 
   for (const template of templates) {
-    if (template.channel === "IN_APP") {
+    if (template.channel === "IN_APP" || excluded.has(template.channel)) {
       continue;
     }
     const handler = HANDLERS[template.channel];
@@ -334,6 +398,7 @@ export async function notify(
     }
     await handler.handle(app.prisma, app, event, {
       jobId: event.jobId,
+      metaKeep: metaConditionalVars(shop),
       smsEnabled: shop.smsEnabled,
       templateBody: template.body,
       templateVars,
@@ -347,7 +412,7 @@ export async function notify(
   // sempre (já tratado no loop acima).
   const smsTemplate = templates.find((t) => t.channel === "SMS");
   const waTemplate = templates.find((t) => t.channel === "WHATSAPP");
-  if (!smsTemplate && waTemplate) {
+  if (!smsTemplate && waTemplate && !excluded.has("SMS")) {
     await HANDLERS.SMS.handle(app.prisma, app, event, {
       jobId: event.jobId,
       smsEnabled: shop.smsEnabled,

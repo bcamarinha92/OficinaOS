@@ -13,7 +13,9 @@ import {
   findJobWithPayments,
   findPaymentWithJob,
 } from "../repositories/payment.repository.js";
+import { isJobInvoiceLocked } from "../utils/job-mutations.js";
 import { createAuditLog } from "./audit.service.js";
+import { resettleJobIssuanceLock } from "./invoicing.service.js";
 
 export interface JobBalance {
   balanceDue: number;
@@ -26,6 +28,9 @@ export interface JobBalance {
  */
 export function computeJobBalance(job: {
   depositAmount?: { toNumber: () => number } | null;
+  /** Desconto global aplicado no documento fiscal (cêntimos) — o saldo
+   * mede-se contra o total faturado, não contra a soma das linhas. */
+  invoiceDiscountCents?: number | null;
   payments?: { amount: { toNumber: () => number } }[];
   partsUsed: { totalCost: { toNumber: () => number } }[];
   repairs: { price: { toNumber: () => number } }[];
@@ -40,7 +45,16 @@ export function computeJobBalance(job: {
     0
   );
   const deposit = job.depositAmount?.toNumber() ?? 0;
-  const balanceDue = Math.max(0, partsSum + repairsSum - deposit - paidTotal);
+  const invoiceDiscount = (job.invoiceDiscountCents ?? 0) / 100;
+  // Arredondado ao cêntimo: um resíduo de vírgula flutuante (ex.: 0,004 €)
+  // não é saldo real — sem isto, a entrega gravava um «pagamento» de 0 €.
+  const balanceDue =
+    Math.round(
+      Math.max(
+        0,
+        partsSum + repairsSum - invoiceDiscount - deposit - paidTotal
+      ) * 100
+    ) / 100;
   return { balanceDue, paidTotal };
 }
 
@@ -87,6 +101,10 @@ export async function add(
   if (isPaymentBlocked(job.status)) {
     return { error: "JOB_IN_TERMINAL_STATUS" as const };
   }
+  // Reparação faturada: acrescentar pagamentos é PERMITIDO até ao saldo em
+  // falta (uma FS por pagar tem de poder ser liquidada) — o teto é
+  // garantido pelo PAYMENT_EXCEEDS_BALANCE abaixo. O que fica bloqueado
+  // é retirar/alterar pagamentos já registados e marcar PD.
 
   const { balanceDue } = computeJobBalance(job);
   if (input.amount > balanceDue) {
@@ -104,6 +122,7 @@ export async function add(
         where: { id: jobId },
         select: {
           depositAmount: true,
+          invoiceDiscountCents: true,
           payments: { select: { amount: true } },
           partsUsed: { select: { totalCost: true } },
           repairs: { select: { price: true } },
@@ -171,8 +190,29 @@ export async function remove(
   if (isPaymentBlocked(payment.job.status)) {
     return { error: "JOB_IN_TERMINAL_STATUS" as const };
   }
+  if (isJobInvoiceLocked(payment.job)) {
+    const resettled = await resettleJobIssuanceLock(prisma, payment.job);
+    if (resettled !== "mutable") {
+      if (resettled === "unknown") {
+        throw new AppError("INVOICE_CONFIRMING");
+      }
+      return { error: "JOB_INVOICED" as const };
+    }
+  }
 
-  await prisma.$transaction(async (tx) => {
+  const deleted = await prisma.$transaction(async (tx) => {
+    // Recheck dentro da transação com lock da linha: uma emissão que
+    // reclame a reparação depois da verificação externa é aqui recusada —
+    // nenhuma escrita financeira acontece depois de a fatura ler as linhas.
+    const stillOpen = await tx.$executeRaw`
+      UPDATE "jobs" SET "updatedAt" = "updatedAt"
+      WHERE "id" = ${jobId}
+        AND "invoiceDocId" IS NULL
+        AND "invoiceIssuingAt" IS NULL
+    `;
+    if (stillOpen === 0) {
+      return { error: "JOB_INVOICED" as const };
+    }
     await deletePaymentById(tx, paymentId);
     await createAuditLog(tx, {
       action: AuditAction.PAYMENT_DELETED,
@@ -181,9 +221,10 @@ export async function remove(
       metadata: { paymentId },
       userId,
     });
+    return true;
   });
 
-  return true;
+  return deleted;
 }
 
 // ─── Paid-on-delivery (one click) ────────────────────────────────────
@@ -196,22 +237,43 @@ export async function setPaymentOnDelivery(
   method: PaymentOnDeliveryMethodType,
   userId: string
 ) {
-  const job = await findJobWithPayments(prisma, jobId);
-  if (!job) {
-    return null;
+  // A confirmação fiscal faz chamadas HTTP ao provider — resolve-se FORA
+  // da transação para não a manter aberta durante a rede.
+  const preJob = await prisma.job.findUnique({
+    select: { id: true, invoiceDocId: true, invoiceIssuingAt: true },
+    where: { id: jobId },
+  });
+  if (preJob && isJobInvoiceLocked(preJob)) {
+    const resettled = await resettleJobIssuanceLock(prisma, preJob);
+    if (resettled !== "mutable") {
+      if (resettled === "unknown") {
+        throw new AppError("INVOICE_CONFIRMING");
+      }
+      return { error: "JOB_INVOICED" as const };
+    }
   }
-  if (isPaymentBlocked(job.status)) {
-    return { error: "JOB_IN_TERMINAL_STATUS" as const };
-  }
-  if (job.paymentOnDeliveryMethod) {
-    return { error: "PAYMENT_ON_DELIVERY_ALREADY_MARKED" as const };
-  }
-  const { balanceDue } = computeJobBalance(job);
-  if (balanceDue <= 0) {
-    return { error: "NO_PAYMENT_DUE" as const };
-  }
+  return await prisma.$transaction(async (tx) => {
+    // Lock the row and revalidate inside the tx — the prechecks (status,
+    // already-marked, balance) race with a concurrent mark/deliver.
+    await tx.$queryRaw`SELECT "id" FROM "jobs" WHERE "id" = ${jobId} FOR UPDATE`;
+    const job = await findJobWithPayments(tx, jobId);
+    if (!job) {
+      return null;
+    }
+    if (isPaymentBlocked(job.status)) {
+      return { error: "JOB_IN_TERMINAL_STATUS" as const };
+    }
+    if (isJobInvoiceLocked(job)) {
+      return { error: "JOB_INVOICED" as const };
+    }
+    if (job.paymentOnDeliveryMethod) {
+      return { error: "PAYMENT_ON_DELIVERY_ALREADY_MARKED" as const };
+    }
+    const { balanceDue } = computeJobBalance(job);
+    if (balanceDue <= 0) {
+      return { error: "NO_PAYMENT_DUE" as const };
+    }
 
-  await prisma.$transaction(async (tx) => {
     await jobUpdate(tx, jobId, { paymentOnDeliveryMethod: method }, {});
     await createAuditLog(tx, {
       action: AuditAction.JOB_UPDATED,
@@ -220,9 +282,9 @@ export async function setPaymentOnDelivery(
       toValue: method,
       userId,
     });
-  });
 
-  return { balanceDue, method };
+    return { balanceDue, method };
+  });
 }
 
 export async function clearPaymentOnDelivery(
@@ -283,6 +345,7 @@ export async function settlePaymentOnDelivery(
       where: { id: jobId },
       select: {
         depositAmount: true,
+        invoiceDiscountCents: true,
         payments: { select: { amount: true } },
         partsUsed: { select: { totalCost: true } },
         repairs: { select: { price: true } },

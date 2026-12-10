@@ -6,6 +6,7 @@ import {
 import { updateNotificationTemplateSchema } from "@shared/schemas/settings.schema";
 import type { FastifyPluginAsync } from "fastify";
 import { requirePermission } from "../middlewares/rbac.js";
+import { getOrCreateShopSettings } from "../repositories/settings.repository.js";
 import {
   getInAppNotifications,
   markAllNotificationsRead,
@@ -21,6 +22,8 @@ import {
   getNotificationTemplates,
   updateNotificationTemplate,
 } from "../services/settings.service.js";
+import { resolveWhatsAppChannel } from "../services/whatsapp-channel.js";
+import { syncWhatsAppTemplates } from "../services/whatsapp-templates.service.js";
 import { getUserId } from "../utils/request.js";
 import { resolveZodErrors } from "../utils/resolve-validation-messages.js";
 
@@ -75,6 +78,18 @@ export const notificationsRoutes: FastifyPluginAsync = async (app) => {
       if (!updated) {
         throw new AppError("TEMPLATE_NOT_FOUND");
       }
+      // Corpo Meta editado: o "APPROVED" guardado pertence ao texto
+      // antigo — sem re-sync o outbox envia o modelo anterior. O sync
+      // deteta a divergência e resubmete. Só em modo Pro/cloud: sem o
+      // módulo "whatsapp-bot" o resolve devolve null e nada corre.
+      if (updated.channel === "WHATSAPP") {
+        const settings = await getOrCreateShopSettings(app.prisma);
+        if (resolveWhatsAppChannel(settings)?.mode === "cloud") {
+          syncWhatsAppTemplates(app.prisma, req.log).catch((err) =>
+            req.log.warn({ err }, "whatsapp-templates sync pós-edição falhou")
+          );
+        }
+      }
       return reply.send(updated);
     }
   );
@@ -99,11 +114,18 @@ export const notificationsRoutes: FastifyPluginAsync = async (app) => {
           ),
         });
       }
+      // Em ponto_only as notificações de oficina (jobs, orçamentos,
+      // clientes) deixam de ser superfície válida: só os tipos ponto_*
+      // são devolvidos — os registos legados de reparações ficam
+      // invisíveis como no resto da API.
+      const settings = await getOrCreateShopSettings(app.prisma);
+      const pontoOnly = settings.shopMode === "ponto_only";
       const result = await getInAppNotifications(
         app.prisma,
         getUserId(req),
         parsed.data.filter,
-        parsed.data.limit
+        parsed.data.limit,
+        pontoOnly ? "ponto_" : undefined
       );
       return reply.send({
         notifications: result.notifications,
@@ -199,7 +221,13 @@ export const notificationsRoutes: FastifyPluginAsync = async (app) => {
       schema: { tags: ["notifications"], summary: "Get outbox logs" },
     },
     async (_req, reply) => {
-      const logs = await getOutboxLogs(app.prisma);
+      const settings = await getOrCreateShopSettings(app.prisma);
+      const pontoOnly = settings.shopMode === "ponto_only";
+      const logs = await getOutboxLogs(
+        app.prisma,
+        50,
+        pontoOnly ? "ponto_" : undefined
+      );
       return reply.send(logs);
     }
   );

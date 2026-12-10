@@ -96,6 +96,8 @@ function buildAppWithDemoGuard() {
     app.post("/api/auth/sign-out", async () => ({ ok: true }));
     app.post("/api/auth/change-password", async () => ({ ok: true }));
     app.post("/api/jobs/abc123/invoice", async () => ({ ok: true }));
+    app.get("/api/ponto/mode", async () => ({ shopMode: "repair_shop" }));
+    app.post("/api/ponto/clock", async () => ({ ok: true }));
     app.get("/api/export/jobs.csv", async () => ({ ok: true }));
     app.post("/api/demo/login", async () => ({ ok: true }));
     return app;
@@ -201,6 +203,23 @@ describe("demo route guard", () => {
     // GET stays open — the settings UI still lists the demo user.
     const res = await app.inject({ method: "GET", url: "/api/users" });
     expect(res.statusCode).toBe(200);
+  });
+
+  it("allows GET /api/ponto/mode but keeps ponto mutations blocked", async () => {
+    process.env.DEMO_MODE = "true";
+    resetEnvForTests();
+    const app = await buildAppWithDemoGuard();
+
+    const mode = await app.inject({ method: "GET", url: "/api/ponto/mode" });
+    expect(mode.statusCode).toBe(200);
+    expect(mode.json()).toEqual({ shopMode: "repair_shop" });
+
+    const mutation = await app.inject({
+      method: "POST",
+      url: "/api/ponto/clock",
+    });
+    expect(mutation.statusCode).toBe(403);
+    expect(mutation.json()).toMatchObject({ code: "DEMO_DISABLED" });
   });
 
   it("blocks AI, exports, cloud settings and invoicing", async () => {
@@ -335,17 +354,24 @@ describe("route classification — every /api route is decided", () => {
     "GET /api/business/targets",
     "GET /api/business/tickets",
     "GET /api/customers",
+    "GET /api/customers/duplicates",
     "GET /api/customers/:id",
     "GET /api/customers/search",
     "GET /api/dashboard/front-desk",
     "GET /api/dashboard/owner",
     "GET /api/dashboard/technician",
     "GET /api/demo/status",
+    "GET /api/external-repairs/suppliers",
+    "GET /api/import/batches",
+    "GET /api/import/mappings",
     "GET /api/intake-requests",
+    "GET /api/invoicing/pending-settlements",
     "GET /api/invoicing/status",
     "GET /api/jobs",
     "GET /api/jobs/:id",
+    "GET /api/jobs/:id/external-repairs",
     "GET /api/jobs/:id/history",
+    "GET /api/jobs/:id/loaner-agreement-preview",
     "GET /api/jobs/:id/notes",
     "GET /api/jobs/:id/quotes",
     "GET /api/jobs/:jobId/referrals",
@@ -357,21 +383,34 @@ describe("route classification — every /api route is decided", () => {
     "GET /api/notifications/outbox",
     "GET /api/notifications/templates",
     "GET /api/parts",
+    "GET /api/parts/inventory-at/export",
+    "GET /api/parts/inventory-at/preview",
     "GET /api/parts/:id",
     "GET /api/parts/:id/restock-suggestion",
     "GET /api/parts/:id/stock-movements",
     "GET /api/parts/restock-forecast",
     "GET /api/payments/:id/payments",
+    "GET /api/ponto/mode",
     "GET /api/public/access-info",
     "GET /api/public/shop",
     "GET /api/public/shop/logo",
+    "GET /api/public/ponto-registos/:token",
     "GET /api/public/sign/:token",
     "GET /api/purchase-orders",
+    "GET /api/loaners",
+    "GET /api/mcp/tokens",
+    "GET /api/mcp/tokens/all",
+    "HEAD /api/mcp/tokens/all",
+    "GET /api/mcp/tokens/",
+    "HEAD /api/mcp/tokens",
+    "HEAD /api/mcp/tokens/",
     "GET /api/receipts/:id/label",
+    "GET /api/receipts/:id/loaner-agreement",
     "GET /api/receipts/:id/receipt",
     "GET /api/repairs",
     "GET /api/repairs/:id",
     "GET /api/reports/cash",
+    "GET /api/reports/cash/today-status",
     "GET /api/reports/cash/session",
     "GET /api/reports/insights",
     "GET /api/reports/operations",
@@ -388,14 +427,27 @@ describe("route classification — every /api route is decided", () => {
     "GET /api/settings",
     "GET /api/settings/ai",
     "GET /api/settings/backups/status",
+    "GET /api/settings/intake-terms",
+    "GET /api/settings/lan-https",
     "GET /api/settings/invoicing",
+    "GET /api/settings/invoicing/taxes",
     "GET /api/settings/shop",
+    "GET /api/settings/trade",
     "GET /api/settings/sms",
+    "GET /api/settings/sms-cloud-device",
     "GET /api/settings/update-check",
     "GET /api/settings/whatsapp",
+    "GET /api/settings/whatsapp/templates",
     "GET /api/setup/status",
     "GET /api/sign-sessions/:token",
     "GET /api/supplier-rmas",
+    "GET /api/supplier-invoices",
+    "GET /api/supplier-invoices/",
+    "GET /api/supplier-invoices/:id",
+    "GET /api/supplier-invoices/:id/attachment",
+    "GET /api/supplier-invoices/reference-suggestions",
+    "GET /api/supplier-invoices/status",
+    "GET /api/supplier-invoices/supplier-lookup",
     "GET /api/suppliers",
     "GET /api/suppliers/:id",
     "GET /api/tasks",
@@ -411,6 +463,8 @@ describe("route classification — every /api route is decided", () => {
     "GET /api/workflow",
     "GET /api/workflow/states",
     "HEAD /api/auth/*",
+    "HEAD /api/import/batches",
+    "HEAD /api/import/mappings",
     "HEAD /api/auth/must-change-password",
     "HEAD /api/brands/:brandId/models/search",
     "HEAD /api/brands/search",
@@ -420,6 +474,7 @@ describe("route classification — every /api route is decided", () => {
     "HEAD /api/business/targets",
     "HEAD /api/business/tickets",
     "HEAD /api/customers",
+    "HEAD /api/customers/duplicates",
     "HEAD /api/customers/",
     "HEAD /api/customers/:id",
     "HEAD /api/customers/search",
@@ -427,13 +482,17 @@ describe("route classification — every /api route is decided", () => {
     "HEAD /api/dashboard/owner",
     "HEAD /api/dashboard/technician",
     "HEAD /api/demo/status",
+    "HEAD /api/external-repairs/suppliers",
     "HEAD /api/intake-requests",
     "HEAD /api/intake-requests/",
+    "HEAD /api/invoicing/pending-settlements",
     "HEAD /api/invoicing/status",
     "HEAD /api/jobs",
     "HEAD /api/jobs/",
     "HEAD /api/jobs/:id",
+    "HEAD /api/jobs/:id/external-repairs",
     "HEAD /api/jobs/:id/history",
+    "HEAD /api/jobs/:id/loaner-agreement-preview",
     "HEAD /api/jobs/:id/notes",
     "HEAD /api/jobs/:id/quotes",
     "HEAD /api/jobs/:jobId/referrals",
@@ -446,6 +505,8 @@ describe("route classification — every /api route is decided", () => {
     "HEAD /api/notifications/templates",
     "HEAD /api/parts",
     "HEAD /api/parts/",
+    "HEAD /api/parts/inventory-at/export",
+    "HEAD /api/parts/inventory-at/preview",
     "HEAD /api/parts/:id",
     "HEAD /api/parts/:id/restock-suggestion",
     "HEAD /api/parts/:id/stock-movements",
@@ -454,15 +515,20 @@ describe("route classification — every /api route is decided", () => {
     "HEAD /api/public/access-info",
     "HEAD /api/public/shop",
     "HEAD /api/public/shop/logo",
+    "HEAD /api/public/ponto-registos/:token",
     "HEAD /api/public/sign/:token",
     "HEAD /api/purchase-orders",
     "HEAD /api/purchase-orders/",
+    "HEAD /api/loaners",
+    "HEAD /api/loaners/",
     "HEAD /api/receipts/:id/label",
+    "HEAD /api/receipts/:id/loaner-agreement",
     "HEAD /api/receipts/:id/receipt",
     "HEAD /api/repairs",
     "HEAD /api/repairs/",
     "HEAD /api/repairs/:id",
     "HEAD /api/reports/cash",
+    "HEAD /api/reports/cash/today-status",
     "HEAD /api/reports/cash/session",
     "HEAD /api/reports/insights",
     "HEAD /api/reports/operations",
@@ -482,15 +548,29 @@ describe("route classification — every /api route is decided", () => {
     "HEAD /api/settings/",
     "HEAD /api/settings/ai",
     "HEAD /api/settings/backups/status",
+    "HEAD /api/settings/intake-terms",
+    "HEAD /api/settings/lan-https",
     "HEAD /api/settings/invoicing",
+    "HEAD /api/settings/invoicing/taxes",
     "HEAD /api/settings/shop",
+    "HEAD /api/settings/trade",
+    "HEAD /api/settings/trade/",
     "HEAD /api/settings/sms",
+    "HEAD /api/settings/sms-cloud-device",
     "HEAD /api/settings/update-check",
     "HEAD /api/settings/whatsapp",
+    "HEAD /api/settings/whatsapp/templates",
     "HEAD /api/setup/status",
     "HEAD /api/sign-sessions/:token",
     "HEAD /api/supplier-rmas",
     "HEAD /api/supplier-rmas/",
+    "HEAD /api/supplier-invoices",
+    "HEAD /api/supplier-invoices/",
+    "HEAD /api/supplier-invoices/:id",
+    "HEAD /api/supplier-invoices/:id/attachment",
+    "HEAD /api/supplier-invoices/reference-suggestions",
+    "HEAD /api/supplier-invoices/status",
+    "HEAD /api/supplier-invoices/supplier-lookup",
     "HEAD /api/suppliers",
     "HEAD /api/suppliers/",
     "HEAD /api/suppliers/:id",
@@ -540,12 +620,18 @@ describe("route classification — every /api route is decided", () => {
     "POST /api/business/tickets",
     "POST /api/customers",
     "POST /api/demo/login",
-    "POST /api/import/jobs",
-    "POST /api/import/parts",
-    "POST /api/import/repairs",
+    "DELETE /api/import/:entity/preview/:previewId",
+    "POST /api/import/:entity",
+    "POST /api/import/:entity/preview",
+    "POST /api/external-repairs/:repairId/cancel",
+    "POST /api/external-repairs/:repairId/return",
     "POST /api/intake-requests/:id/convert",
     "POST /api/intake-requests/:id/dismiss",
+    "POST /api/intake-requests/:id/quote-suggestion",
     "POST /api/jobs",
+    "POST /api/jobs/:id/external-repairs",
+    "POST /api/jobs/:id/loaner-signature",
+    "POST /api/jobs/:id/loaner-signature-session",
     "POST /api/jobs/:id/notes",
     "POST /api/jobs/:id/parts",
     "POST /api/jobs/:id/payment-on-delivery",
@@ -562,6 +648,8 @@ describe("route classification — every /api route is decided", () => {
     "POST /api/public/quote-respond",
     "POST /api/public/sign/:token",
     "POST /api/public/sms/inbound/:token",
+    "POST /api/public/whatsapp/evolution/inbound",
+    "POST /api/public/whatsapp/evolution/inbound/:token",
     "POST /api/purchase-orders",
     "POST /api/receipts/:id/print",
     "POST /api/repairs",
@@ -575,6 +663,7 @@ describe("route classification — every /api route is decided", () => {
     "POST /api/sales/:id/print-receipt",
     "POST /api/sign-sessions",
     "POST /api/sign-sessions/:token/invalidate",
+    "POST /api/sign-sessions/:token/send",
     "POST /api/supplier-rmas",
     "POST /api/suppliers",
     "POST /api/tasks",
@@ -923,14 +1012,6 @@ describe("outbound choke points — no fetch is ever reached", () => {
         ),
     ],
     [
-      "registerSmsWebhook",
-      async () =>
-        (await import("../services/sms.service.js")).registerSmsWebhook(
-          { url: "http://x", user: "u", password: "p" },
-          "http://cb"
-        ),
-    ],
-    [
       "checkSmsGateway",
       async () =>
         (await import("../services/sms.service.js")).checkSmsGateway({
@@ -953,7 +1034,8 @@ describe("outbound choke points — no fetch is ever reached", () => {
         (await import("../services/evolution.service.js")).sendEvolutionText(
           { apiKey: "k", baseUrl: "http://x", instance: "i" },
           "910000001",
-          "hi"
+          "hi",
+          null
         ),
     ],
     [
@@ -978,7 +1060,10 @@ describe("outbound choke points — no fetch is ever reached", () => {
     ],
     [
       "startUpdate",
-      async () => (await import("../services/update.service.js")).startUpdate(),
+      async () =>
+        (await import("../services/update.service.js")).startUpdate(
+          {} as never
+        ),
     ],
     [
       "testAiConnection",
@@ -1061,6 +1146,16 @@ describe("data-io import cap in demo", () => {
     expect(DEMO_IMPORT_MAX_ROWS).toBe(50);
     const { isDemoBlockedPath } = await import("../lib/demo.js");
     expect(isDemoBlockedPath("POST", "/api/import/parts")).toBe(false);
+  });
+
+  it("blocks import batch undo in DEMO_MODE", async () => {
+    process.env.DEMO_MODE = "true";
+    resetEnvForTests();
+    const { isDemoBlockedPath } = await import("../lib/demo.js");
+    expect(isDemoBlockedPath("POST", "/api/import/batches/b1/undo")).toBe(true);
+    expect(isDemoBlockedPath("GET", "/api/import/batches")).toBe(false);
+    expect(isDemoBlockedPath("POST", "/api/import/mappings")).toBe(true);
+    expect(isDemoBlockedPath("GET", "/api/import/mappings")).toBe(false);
   });
 });
 

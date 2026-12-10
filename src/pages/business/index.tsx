@@ -19,10 +19,11 @@ import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { useCan } from "@/hooks/use-can";
 import api from "@/lib/api";
+import { formatCurrency } from "@/lib/format";
 import { BusinessHistory } from "./history";
 import { MessageLinks } from "./message-links";
 
-const MONEY_PATTERN = /^\d{1,10}(\.\d{1,2})?$/;
+const MONEY_PATTERN = /^\d{1,10}([.,]\d{1,2})?$/;
 type Module = "tickets" | "messages" | "agreements";
 interface Entry {
   customer?: { id: string; name: string };
@@ -105,7 +106,19 @@ function empty(module: Module): Record<string, string> {
   }
   return result;
 }
+function serializeField(field: FormField, raw: string): unknown {
+  if (field.type === "date") {
+    return raw ? new Date(`${raw}T00:00:00Z`).toISOString() : null;
+  }
+  if (field.type === "money" || field.type === "rate") {
+    return raw.replace(",", ".");
+  }
+  return raw;
+}
 export default function BusinessPage({ module }: { module: Module }) {
+  // Encomendas e acordos são denominados em EUR por contrato do módulo
+  // (docs/business-support.md) — a moeda da loja não se aplica aqui.
+  const fmt = (v: number) => formatCurrency(v, "EUR");
   const { t } = useTranslation();
   const [params] = useSearchParams();
   const recordId = params.get("recordId") || undefined;
@@ -164,11 +177,7 @@ export default function BusinessPage({ module }: { module: Module }) {
         supplierId: form.supplierId || null,
       };
       for (const field of fields[module]) {
-        if (field.type === "date") {
-          data[field.name] = form[field.name]
-            ? new Date(`${form[field.name]}T00:00:00Z`).toISOString()
-            : null;
-        }
+        data[field.name] = serializeField(field, form[field.name]);
       }
       if (editing) {
         await api.patch(`/business/${module}/${editing}`, data);
@@ -197,9 +206,9 @@ export default function BusinessPage({ module }: { module: Module }) {
     )
   ) {
     commission = commissionGross(
-      form.commissionBasisNet,
-      form.commissionRate,
-      form.vatRate
+      form.commissionBasisNet.replace(",", "."),
+      form.commissionRate.replace(",", "."),
+      form.vatRate.replace(",", ".")
     );
   }
   return (
@@ -251,7 +260,7 @@ export default function BusinessPage({ module }: { module: Module }) {
             ))}
             {commission && (
               <p>
-                {t("business.commission_total")}: {commission} €
+                {t("business.commission_total")}: {fmt(Number(commission))}
               </p>
             )}
             <div className="flex gap-2">
@@ -373,12 +382,12 @@ export default function BusinessPage({ module }: { module: Module }) {
                         </p>
                         <p>
                           {t("business.fields.amountGross")}:{" "}
-                          {String(entry.amountGross)} € ·{" "}
+                          {fmt(Number(entry.amountGross))} ·{" "}
                           {t(`business.values.${entry.interval}`)}
                         </p>
                         <p>
                           {t("business.fields.paidGross")}:{" "}
-                          {String(entry.paidGross)} €
+                          {fmt(Number(entry.paidGross))}
                         </p>
                         {Boolean(entry.renewsAt) && (
                           <p>
@@ -451,13 +460,11 @@ function BusinessFormField({
     const numeric = field.type === "money" || field.type === "rate";
     control = (
       <Input
-        max={field.type === "rate" ? "100" : undefined}
+        inputMode={numeric ? "decimal" : undefined}
         maxLength={300}
-        min={numeric ? "0" : undefined}
         onChange={(event) => onChange(event.target.value)}
         required={field.required}
-        step={numeric ? "0.01" : undefined}
-        type={numeric ? "number" : (field.type ?? "text")}
+        type={numeric ? "text" : (field.type ?? "text")}
         value={value}
       />
     );

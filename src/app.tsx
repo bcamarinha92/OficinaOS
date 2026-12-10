@@ -2,14 +2,17 @@ import type { RoleType } from "@shared/constants";
 import { Role } from "@shared/constants";
 import { lazy, Suspense, useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { Link, Route, Routes } from "react-router";
+import { Navigate, Route, Routes } from "react-router";
 import CommandPalette from "@/components/modules/command-palette";
 import DashboardLayout from "@/components/modules/dashboard-layout";
 import DemoBanner from "@/components/modules/demo-banner";
+import NotFoundContent from "@/components/modules/not-found-content";
 import ProtectedRoute, {
   RequirePermission,
 } from "@/components/modules/protected-route";
 import { ChunkErrorBoundary } from "@/components/ui/chunk-error-boundary";
+import { useCan } from "@/hooks/use-can";
+import { useShopMode } from "@/hooks/use-shop-mode";
 import { useAuthStore } from "@/stores/auth";
 
 const AiAnalystPage = lazy(() => import("@/pages/ai-analyst"));
@@ -30,8 +33,10 @@ const TechnicianDashboardPage = lazy(
 const ReturnsListPage = lazy(() => import("@/pages/returns"));
 const ReturnDetailPage = lazy(() => import("@/pages/returns/detail"));
 const TradeInsPage = lazy(() => import("@/pages/trade-ins"));
+const LoanersPage = lazy(() => import("@/pages/loaners"));
 const PartRequestsPage = lazy(() => import("@/pages/part-requests"));
 const MarketPricesPage = lazy(() => import("@/pages/market-prices"));
+const InboxPage = lazy(() => import("@/pages/inbox"));
 const JobsPage = lazy(() => import("@/pages/jobs"));
 const PurchaseOrdersPage = lazy(() => import("@/pages/purchase-orders"));
 const BusinessPage = lazy(() => import("@/pages/business"));
@@ -39,6 +44,9 @@ const TasksPage = lazy(() => import("@/pages/tasks"));
 const JobDetailPage = lazy(() => import("@/pages/jobs/detail"));
 const NotificationsPage = lazy(() => import("@/pages/notifications"));
 const PartsCatalogPage = lazy(() => import("@/pages/parts"));
+const PontoPage = lazy(() => import("@/pages/ponto"));
+const PontoInfoPage = lazy(() => import("@/pages/ponto/info"));
+const PontoQrPage = lazy(() => import("@/pages/ponto/qr"));
 const PosPage = lazy(() => import("@/pages/pos"));
 const PreCheckPage = lazy(() => import("@/pages/pre-check"));
 const ProfilePage = lazy(() => import("@/pages/profile"));
@@ -49,6 +57,10 @@ const SettingsPage = lazy(() => import("@/pages/settings"));
 const SignPage = lazy(() => import("@/pages/sign"));
 const SupplierRmasPage = lazy(() => import("@/pages/rmas"));
 const SuppliersPage = lazy(() => import("@/pages/suppliers"));
+const SupplierInvoicesPage = lazy(() => import("@/pages/supplier-invoices"));
+const SupplierInvoiceDetailPage = lazy(
+  () => import("@/pages/supplier-invoices/detail")
+);
 const SupplierDetailPage = lazy(() => import("@/pages/suppliers/detail"));
 const TrackingPage = lazy(() => import("@/pages/tracking"));
 
@@ -62,26 +74,9 @@ const DASHBOARD_LAZY_MAP: Record<
 };
 
 function NotFoundPage() {
-  const { t } = useTranslation();
   return (
     <DashboardLayout>
-      <div className="flex flex-col items-center justify-center py-24">
-        <span className="material-symbols-outlined text-6xl text-on-surface-variant/40">
-          error_outline
-        </span>
-        <h1 className="mt-4 font-extrabold font-headline text-3xl text-on-surface">
-          {t("not_found.title")}
-        </h1>
-        <p className="mt-2 text-on-surface-variant">
-          {t("not_found.description")}
-        </p>
-        <Link
-          className="mt-6 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-primary px-6 font-bold text-on-primary text-sm"
-          to="/"
-        >
-          {t("not_found.go_home")}
-        </Link>
-      </div>
+      <NotFoundContent />
     </DashboardLayout>
   );
 }
@@ -95,6 +90,30 @@ function PageSkeleton() {
       className="m-4 h-96 animate-pulse rounded-xl bg-surface-container-low"
       role="status"
     />
+  );
+}
+
+function HomePage({
+  dashboard: DashboardComponent,
+}: {
+  dashboard: React.LazyExoticComponent<() => React.JSX.Element>;
+}) {
+  const { isLoading, isPontoOnly } = useShopMode();
+  const canViewPonto = useCan({ reports: ["viewShop"] });
+  if (isLoading) {
+    return (
+      <DashboardLayout>
+        <PageSkeleton />
+      </DashboardLayout>
+    );
+  }
+  if (isPontoOnly && !canViewPonto) {
+    return <Navigate replace to="/profile" />;
+  }
+  return (
+    <DashboardLayout>
+      {isPontoOnly ? <PontoPage /> : <DashboardComponent />}
+    </DashboardLayout>
   );
 }
 
@@ -126,11 +145,7 @@ export default function App() {
           </Route>
           <Route element={<ProtectedRoute />}>
             <Route
-              element={
-                <DashboardLayout>
-                  <DashboardComponent />
-                </DashboardLayout>
-              }
+              element={<HomePage dashboard={DashboardComponent} />}
               path="/"
             />
             <Route
@@ -151,6 +166,22 @@ export default function App() {
                   </DashboardLayout>
                 }
                 path="/purchase-orders"
+              />
+              <Route
+                element={
+                  <DashboardLayout>
+                    <SupplierInvoicesPage />
+                  </DashboardLayout>
+                }
+                path="/supplier-invoices"
+              />
+              <Route
+                element={
+                  <DashboardLayout>
+                    <SupplierInvoiceDetailPage />
+                  </DashboardLayout>
+                }
+                path="/supplier-invoices/:id"
               />
             </Route>
             <Route element={<RequirePermission perm={{ jobs: ["view"] }} />}>
@@ -181,6 +212,16 @@ export default function App() {
                   </DashboardLayout>
                 }
                 path="/agreements"
+              />
+            </Route>
+            <Route element={<RequirePermission perm={{ inbox: ["view"] }} />}>
+              <Route
+                element={
+                  <DashboardLayout>
+                    <InboxPage />
+                  </DashboardLayout>
+                }
+                path="/inbox"
               />
             </Route>
             <Route element={<RequirePermission perm={{ jobs: ["view"] }} />}>
@@ -231,6 +272,16 @@ export default function App() {
                   </DashboardLayout>
                 }
                 path="/trade-ins"
+              />
+            </Route>
+            <Route element={<RequirePermission perm={{ loaners: ["view"] }} />}>
+              <Route
+                element={
+                  <DashboardLayout>
+                    <LoanersPage />
+                  </DashboardLayout>
+                }
+                path="/loaners"
               />
             </Route>
             <Route element={<RequirePermission perm={{ jobs: ["view"] }} />}>
@@ -350,6 +401,10 @@ export default function App() {
                 }
                 path="/settings"
               />
+              {/* Standalone print sheets — no DashboardLayout chrome so the
+                  A4/A5 PDFs stay clean. */}
+              <Route element={<PontoInfoPage />} path="/ponto/info" />
+              <Route element={<PontoQrPage />} path="/ponto/qr" />
             </Route>
             <Route element={<RequirePermission perm={{ ai: ["access"] }} />}>
               <Route
@@ -407,6 +462,18 @@ export default function App() {
                   </DashboardLayout>
                 }
                 path="/customers/:id"
+              />
+            </Route>
+            <Route
+              element={<RequirePermission perm={{ reports: ["viewShop"] }} />}
+            >
+              <Route
+                element={
+                  <DashboardLayout>
+                    <PontoPage />
+                  </DashboardLayout>
+                }
+                path="/ponto"
               />
             </Route>
             <Route

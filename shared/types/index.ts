@@ -9,6 +9,7 @@ export type Job = Prisma.JobGetPayload<{
   include: {
     customer: true;
     device: { include: { brand: true } };
+    loanerDevice: true;
     technician: { select: { id: true; name: true; username: true } };
     photos: true;
     notes: {
@@ -20,11 +21,15 @@ export type Job = Prisma.JobGetPayload<{
     partsUsed: true;
     payments: { select: { amount: true } };
     repairs: true;
+    externalRepairs: {
+      include: { supplier: { select: { id: true; name: true } } };
+    };
   };
 }> & {
   // Server-computed fields (see job.service getById)
   balanceDue?: number;
   finalCost?: number;
+  loanerSignatureValid?: boolean;
   paidTotal?: number;
   margin?: number;
 };

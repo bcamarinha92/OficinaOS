@@ -1,6 +1,6 @@
 import {
   CashSessionStatus,
-  Prisma,
+  type Prisma,
   type PrismaClient,
 } from "@generated/client";
 import { AppError } from "@shared/errors/app-error.js";
@@ -11,6 +11,7 @@ import type {
   CashSessionDTO,
 } from "@shared/types/reports";
 import type { DbClient } from "../repositories/types.js";
+import { isUniqueViolation } from "../utils/prisma-errors.js";
 import { todayRange, toMoney } from "../utils/time-range.js";
 import {
   computeCashReport,
@@ -88,6 +89,13 @@ function toSessionDTO(row: CashSessionRow): CashSessionDTO {
  * ambiguous because DST shifts can produce the same UTC instant for
  * different local days. Sessions are always looked up within the
  * shop's current timezone so the key stays stable.
+ *
+ * Known limitation, accepted by design: in the Azores the repeated hour
+ * of the autumn clock change (00:00–01:00, one October Sunday) can
+ * attribute anything recorded in that hour to the wrong day, because
+ * the session anchor is a civil day rather than an instant. Covering it
+ * would require re-anchoring sessions in instants — disproportionate
+ * for one hour a year (documented in CHANGELOG-v1.0.25).
  */
 async function findForDay(
   prisma: Db,
@@ -139,10 +147,7 @@ export async function getSessionForDay(
     return toSessionDTO(created);
   } catch (err) {
     // Two owners opening the day at once: the unique key arbitrated.
-    if (
-      err instanceof Prisma.PrismaClientKnownRequestError &&
-      err.code === "P2002"
-    ) {
+    if (isUniqueViolation(err)) {
       const winner = await findForDay(db, range.start, scope.shopTz);
       if (winner) {
         return toSessionDTO(winner);

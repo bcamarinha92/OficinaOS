@@ -1,4 +1,5 @@
-import type { JobStatusType } from "@shared/constants";
+import type { JobStatusType } from "@shared/constants/job-statuses";
+import type { PaymentMethodType } from "@shared/constants/payment-methods";
 import type {
   Job,
   JobNote,
@@ -26,11 +27,13 @@ interface JobsState {
     jobId: string,
     data: {
       partId?: string;
+      tradeInId?: string;
       partName: string;
       category: string;
       unitPrice: number;
       quantity?: number;
       supplier?: string;
+      isAccessory?: boolean;
     }
   ) => Promise<JobPart>;
   addPayment: (
@@ -49,7 +52,8 @@ interface JobsState {
   addWaitingPart: (
     jobId: string,
     partName: string,
-    supplier?: string
+    supplier?: string,
+    expectedAt?: string
   ) => Promise<JobPartsWaiting>;
   clearError: () => void;
   clearPaymentOnDelivery: (jobId: string) => Promise<void>;
@@ -71,8 +75,8 @@ interface JobsState {
     intakeChecklist?: Record<string, "ok" | "fail" | null>;
     intakeSignatureDataUrl?: string;
     signatureSessionToken?: string;
-    intakeTermsText?: string;
     intakeLocale?: string;
+    intakeTermsVersion?: number;
     estimatedCost?: number;
     estimatedDate?: string;
     depositAmount?: number;
@@ -133,7 +137,9 @@ interface JobsState {
     status: JobStatusType,
     reason?: string,
     actualLaborHours?: number,
-    qcChecklist?: Record<string, "ok" | "fail" | null>
+    qcChecklist?: Record<string, "ok" | "fail" | null>,
+    loanerReturned?: boolean,
+    payment?: { amount: number; method: PaymentMethodType }
   ) => Promise<Job>;
   updateJob: (id: string, data: Record<string, unknown>) => Promise<Job>;
 }
@@ -240,7 +246,9 @@ export const useJobsStore = create<JobsState>((set) => ({
     status,
     reason,
     actualLaborHours,
-    qcChecklist
+    qcChecklist,
+    loanerReturned,
+    payment
   ) => {
     set({ error: null });
     try {
@@ -249,6 +257,8 @@ export const useJobsStore = create<JobsState>((set) => ({
         reason,
         actualLaborHours,
         qcChecklist,
+        loanerReturned,
+        payment,
       });
       const updated = res.data as Job;
       set((state) => ({
@@ -298,12 +308,19 @@ export const useJobsStore = create<JobsState>((set) => ({
     }
   },
 
-  addWaitingPart: async (jobId, partName, supplier) => {
+  addWaitingPart: async (jobId, partName, supplier, expectedAt) => {
     set({ error: null });
     try {
       const res = await api.post(`/jobs/${jobId}/waiting-parts`, {
         partName,
         supplier,
+        // <input type="date"> yields YYYY-MM-DD; the schema wants ISO.
+        // Noon UTC keeps a date-only value on the same calendar day in
+        // every timezone — midnight in the browser tz shifted a day
+        // when the bot formatted it in the shop tz.
+        expectedAt: expectedAt
+          ? new Date(`${expectedAt}T12:00:00Z`).toISOString()
+          : undefined,
       });
       set((state) => ({
         jobs: state.jobs.map((j) =>

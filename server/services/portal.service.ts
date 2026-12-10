@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { PrismaClient } from "@generated/client";
 import { AppError } from "@shared/errors/app-error.js";
 import type { FastifyBaseLogger } from "fastify";
@@ -17,6 +18,19 @@ import { respondToQuote } from "./job-quote.service.js";
  */
 
 const TRAILING_SLASH_RE = /\/+$/;
+
+// A cloud guarda só sha256(token): as listagens devolvem tokenHash e as
+// comparações são sempre contra o hash do accessCode local.
+// Tokens legítimos são hex (a app gera randomBytes(16) → 32 chars; páginas
+// legacy podem ter 8+). Sem correspondência não se envia pedido nenhum — um
+// undefined/null aqui viraria "undefined"/"null" na URL, o ruído exato que
+// se viu nos logs da cloud em produção.
+const PORTAL_TOKEN_RE = /^[a-f0-9]{8,64}$/;
+const TOKEN_HASH_RE = /^[a-f0-9]{64}$/;
+
+function tokenHash(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
 
 async function cloudAuth(
   prisma: PrismaClient
@@ -91,10 +105,18 @@ export async function unpublishJobPortal(
     throw new AppError("JOB_NOT_FOUND");
   }
   const { apiUrl, token } = await cloudAuth(prisma);
-  const res = await cloudFetch(apiUrl, `/portal/pages/${job.accessCode}`, {
-    method: "DELETE",
-    token,
-  }).catch(() => null);
+  let res: Awaited<ReturnType<typeof cloudFetch>> | null = null;
+  if (PORTAL_TOKEN_RE.test(job.accessCode ?? "")) {
+    res = await cloudFetch(apiUrl, `/portal/pages/${job.accessCode}`, {
+      method: "DELETE",
+      token,
+    }).catch(() => null);
+  } else {
+    log.warn(
+      { jobId },
+      "portal unpublish skipped — accessCode ausente ou inválido"
+    );
+  }
   if (res && !res.ok && res.status !== 404) {
     log.warn({ status: res.status }, "portal unpublish failed");
   }
@@ -106,7 +128,7 @@ export async function unpublishJobPortal(
 
 interface CloudPage {
   jobCode: string;
-  token: string;
+  tokenHash: string;
   updatedAt: string;
 }
 
@@ -135,7 +157,7 @@ async function republishStalePages(ctx: SyncCtx): Promise<void> {
   }
   const cloudPages = (pagesRes.body as { pages?: CloudPage[] }).pages ?? [];
   const pages = cloudPages.reduce<Record<string, Date>>((m, p) => {
-    m[p.token] = new Date(p.updatedAt);
+    m[p.tokenHash] = new Date(p.updatedAt);
     return m;
   }, {});
 
@@ -148,13 +170,18 @@ async function republishStalePages(ctx: SyncCtx): Promise<void> {
       updatedAt: true,
     },
   });
-  const liveTokens = new Set(published.map((j) => j.accessCode));
+  const liveHashes = new Set(published.map((j) => tokenHash(j.accessCode)));
 
   // Órfãs: páginas públicas na cloud mas despublicadas localmente
-  // (a loja removeu o link enquanto a cloud estava inacessível).
+  // (a loja removeu o link enquanto a cloud estava inacessível). O token
+  // cru já não vem da cloud — apaga-se pelo hash.
   for (const page of cloudPages) {
-    if (!liveTokens.has(page.token)) {
-      await cloudFetch(ctx.apiUrl, `/portal/pages/${page.token}`, {
+    if (!liveHashes.has(page.tokenHash)) {
+      if (!TOKEN_HASH_RE.test(page.tokenHash ?? "")) {
+        ctx.log.warn("portal orphan cleanup skipped — tokenHash inválido");
+        continue;
+      }
+      await cloudFetch(ctx.apiUrl, `/portal/pages/by-hash/${page.tokenHash}`, {
         method: "DELETE",
         token: ctx.token,
       }).catch(() => null);
@@ -162,7 +189,7 @@ async function republishStalePages(ctx: SyncCtx): Promise<void> {
   }
 
   for (const job of published) {
-    const cloudStamp = pages[job.accessCode];
+    const cloudStamp = pages[tokenHash(job.accessCode)];
     if (cloudStamp && cloudStamp >= job.updatedAt) {
       continue;
     }
@@ -254,7 +281,13 @@ async function collectReplies(ctx: SyncCtx): Promise<void> {
       ackIds.push(r.id);
     } catch (err) {
       ctx.log.warn({ err, replyId: r.id }, "portal reply failed");
-      ackIds.push(r.id); // poisoned reply — don't retry forever
+      // AppError = falha de negócio (job em estado incompatível, etc.) —
+      // a resposta nunca vai passar, ack para não re-tentar para sempre.
+      // Falhas transitórias (BD, rede) ficam sem ack: a cloud re-entrega
+      // no próximo ciclo e a resposta do cliente não se perde.
+      if (err instanceof AppError) {
+        ackIds.push(r.id);
+      }
     }
   }
 

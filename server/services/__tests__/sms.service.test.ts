@@ -13,6 +13,22 @@ vi.mock("../../repositories/notification.repository.js", () => ({
   findManyUsers: mocks.findManyUsers,
 }));
 
+vi.mock("../cloud.service.js", () => ({
+  cloudFetch: vi.fn(async (_url: string, path: string) => ({
+    body: path.includes("/ai/bot-reply")
+      ? {
+          escalate: true,
+          jobId: null,
+          reply:
+            "Olá! Não encontrei reparações associadas a este número. Se és cliente, confirma connosco — Loja Teste.",
+          type: "reply",
+        }
+      : {},
+    ok: true,
+    status: 200,
+  })),
+}));
+
 vi.mock("../job-quote.service.js", () => ({
   respondToQuote: mocks.respondToQuote,
 }));
@@ -21,7 +37,6 @@ import {
   checkSmsGateway,
   decryptSmsConfig,
   handleInboundSms,
-  registerSmsWebhook,
   sendSms,
 } from "../sms.service.js";
 
@@ -44,17 +59,35 @@ function fetchOk(body: unknown = {}) {
 }
 
 function fakePrisma(row: Record<string, unknown>) {
-  return {
+  const prisma = {
+    $queryRaw: vi.fn(async () => []),
+    $transaction: vi.fn(),
+    botInboundReceipt: {
+      findUnique: vi.fn(async () => null),
+      upsert: vi.fn(async (args: { create: Record<string, unknown> }) => ({
+        id: "receipt-1",
+        ...args.create,
+      })),
+    },
     customer: { findMany: vi.fn(async () => []) },
     job: { findMany: vi.fn(async () => []) },
     shopSettings: {
       findUnique: vi.fn(async () => row),
     },
-  } as never;
+  };
+  prisma.$transaction.mockImplementation(async (fn: (tx: unknown) => unknown) =>
+    fn(prisma)
+  );
+  return prisma as never;
 }
 
 const ENABLED_ROW = {
+  // WP0.4 — sem config de Cloud o bot não responde (regras na Cloud).
+  botAiEnabled: true,
+  cloudApiUrl: "http://cloud.test",
   cloudEntitlements: ["sms"],
+  cloudShopTokenEncrypted: encryptSecret("shop-tok"),
+  cloudSyncedAt: new Date(),
   countryCode: "PT",
   currency: "EUR",
   phone: "912345678",
@@ -157,7 +190,11 @@ describe("sendSms", () => {
       vi.fn(() => Promise.reject(new Error("ECONNREFUSED")))
     );
     const res = await sendSms(config, "912345678", "hi");
-    expect(res).toEqual({ error: "ECONNREFUSED", success: false });
+    expect(res).toEqual({
+      error: "ECONNREFUSED",
+      success: false,
+      uncertain: true,
+    });
   });
 });
 
@@ -178,44 +215,11 @@ describe("checkSmsGateway", () => {
   });
 });
 
-describe("registerSmsWebhook", () => {
-  it("re-registers idempotently: deletes the old hook, POSTs the new one", async () => {
-    const calls: { init: RequestInit; url: string }[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn((url: string, init: RequestInit = {}) => {
-        calls.push({ init, url });
-        if (init.method === "DELETE") {
-          return Promise.resolve({ ok: true });
-        }
-        return Promise.resolve({
-          json: async () => [{ id: "oficinaos-inbound" }],
-          ok: true,
-          status: 200,
-          text: async () => "",
-        });
-      })
-    );
-
-    const res = await registerSmsWebhook(
-      config,
-      "http://192.168.1.10:4000/api/public/sms/inbound/tok123"
-    );
-
-    expect(res.success).toBe(true);
-    expect(calls[0]?.url).toBe("http://192.168.1.50:8080/webhooks");
-    expect(calls[1]?.init.method).toBe("DELETE");
-    const reg = calls.find((c) => c.init.method === "POST");
-    expect(JSON.parse(reg?.init.body as string)).toEqual({
-      event: "sms:received",
-      id: "oficinaos-inbound",
-      url: "http://192.168.1.10:4000/api/public/sms/inbound/tok123",
-    });
-  });
-});
-
 describe("handleInboundSms", () => {
-  it("replies even without cloud entitlements — SMS is core", async () => {
+  // Grátis não envia nada (decisão 2026-11-23): a resposta do bot é um
+  // envio — a função recusa sem o módulo "sms" fresco, como defesa
+  // extra ao gate da rota inbound.
+  it("fork hdt: handles inbound SMS without the sms entitlement", async () => {
     const fetchMock = fetchOk();
     vi.stubGlobal("fetch", fetchMock);
     const prisma = fakePrisma({ ...ENABLED_ROW, cloudEntitlements: [] });
@@ -258,8 +262,28 @@ describe("handleInboundSms", () => {
     expect(url).toBe("http://192.168.1.50:8080/message");
     const body = JSON.parse(init.body as string);
     expect(body.phoneNumbers).toEqual(["+351999888777"]);
-    expect(body.textMessage.text).toContain("Não encontrei reparações");
+    // Auto replies are transliterated to GSM-7 (no accents).
+    expect(body.textMessage.text).toContain("Nao encontrei reparacoes");
     // Escalated: staff was looked up
     expect(mocks.findManyUsers).toHaveBeenCalled();
+  });
+  it("PARAR com transação de revogação falhada devolve falha reentregável", async () => {
+    const fetchMock = fetchOk();
+    vi.stubGlobal("fetch", fetchMock);
+    const prisma = fakePrisma(ENABLED_ROW) as unknown as {
+      $transaction: ReturnType<typeof vi.fn>;
+    };
+    prisma.$transaction.mockRejectedValueOnce(new Error("db down"));
+
+    const result = await handleInboundSms(
+      prisma as never,
+      log,
+      undefined,
+      "351912345678",
+      "PARAR"
+    );
+
+    expect(result).toBe(true);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 });

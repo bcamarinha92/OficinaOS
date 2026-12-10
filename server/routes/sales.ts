@@ -1,10 +1,15 @@
 import { AppError } from "@shared/errors/app-error.js";
+import { issueInvoiceSchema } from "@shared/schemas/job.schema";
 import {
   createSaleSchema,
   listSalesQuerySchema,
 } from "@shared/schemas/sale.schema";
 import type { FastifyPluginAsync } from "fastify";
 import { resolveUrls } from "../config/env.js";
+import {
+  documentLocaleQuerystringSchema,
+  parseDocumentLocaleQuery,
+} from "../lib/document-locale.js";
 import { requirePermission } from "../middlewares/rbac.js";
 import { findShopSettingsUnique } from "../repositories/settings.repository.js";
 import {
@@ -12,6 +17,7 @@ import {
   sendEscPos,
 } from "../services/escpos.service.js";
 import { issueInvoiceForSale } from "../services/invoicing.service.js";
+import { saleMargin } from "../services/margin.service.js";
 import { renderSaleReceiptHtml } from "../services/receipt.service.js";
 import {
   create as createSale,
@@ -102,7 +108,20 @@ export const saleRoutes: FastifyPluginAsync = async (app) => {
       if (!sale) {
         throw new AppError("SALE_NOT_FOUND");
       }
-      return reply.send(sale);
+      const costPerm = await app.auth.api.userHasPermission({
+        body: {
+          role: getRole(req),
+          permissions: { parts: ["viewCost"] },
+        },
+      });
+      if (!costPerm.success) {
+        return reply.send({
+          ...sale,
+          items: sale.items.map(({ unitCostAtUse: _cost, ...item }) => item),
+        });
+      }
+      const margin = await saleMargin(app.prisma, sale);
+      return reply.send({ ...sale, margin });
     }
   );
 
@@ -117,6 +136,7 @@ export const saleRoutes: FastifyPluginAsync = async (app) => {
           properties: { id: { type: "string" } },
           required: ["id"],
         },
+        querystring: documentLocaleQuerystringSchema,
       },
     },
     async (req, reply) => {
@@ -135,7 +155,7 @@ export const saleRoutes: FastifyPluginAsync = async (app) => {
         app.prisma,
         sale as unknown as Parameters<typeof renderSaleReceiptHtml>[1],
         baseUrl,
-        { locale: req.locale }
+        { locale: parseDocumentLocaleQuery(req.query) }
       );
 
       return reply
@@ -161,7 +181,16 @@ export const saleRoutes: FastifyPluginAsync = async (app) => {
     },
     async (req, reply) => {
       const { id } = req.params as { id: string };
-      const issued = await issueInvoiceForSale(app.prisma, id, app.log);
+      const parsed = issueInvoiceSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw new AppError("VALIDATION_ERROR");
+      }
+      const issued = await issueInvoiceForSale(
+        app.prisma,
+        id,
+        app.log,
+        parsed.data
+      );
       return reply.status(201).send(issued);
     }
   );
@@ -177,6 +206,7 @@ export const saleRoutes: FastifyPluginAsync = async (app) => {
           properties: { id: { type: "string" } },
           required: ["id"],
         },
+        querystring: documentLocaleQuerystringSchema,
       },
     },
     async (req, reply) => {
@@ -189,7 +219,7 @@ export const saleRoutes: FastifyPluginAsync = async (app) => {
       const data = buildSaleReceiptEscPos(
         settings,
         sale as unknown as Parameters<typeof buildSaleReceiptEscPos>[1],
-        { locale: req.locale }
+        { locale: parseDocumentLocaleQuery(req.query) }
       );
       await sendEscPos(settings, data);
       return reply.send({ ok: true });

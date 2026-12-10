@@ -2,6 +2,10 @@ import { AppError } from "@shared/errors/app-error.js";
 import { jobIdParamSchema } from "@shared/schemas/receipt.schema";
 import type { FastifyPluginAsync } from "fastify";
 import { resolveUrls } from "../config/env.js";
+import {
+  documentLocaleQuerystringSchema,
+  parseDocumentLocaleQuery,
+} from "../lib/document-locale.js";
 import { requirePermission } from "../middlewares/rbac.js";
 import { findShopSettingsUnique } from "../repositories/settings.repository.js";
 import {
@@ -11,6 +15,7 @@ import {
 import { getById as getJobById } from "../services/job.service.js";
 import {
   renderLabelHtml,
+  renderLoanerAgreementHtml,
   renderReceiptHtml,
 } from "../services/receipt.service.js";
 import { getRole } from "../utils/request.js";
@@ -29,6 +34,7 @@ export const receiptRoutes: FastifyPluginAsync = async (app) => {
           properties: { id: { type: "string" } },
           required: ["id"],
         },
+        querystring: documentLocaleQuerystringSchema,
       },
     },
     async (req, reply) => {
@@ -55,13 +61,14 @@ export const receiptRoutes: FastifyPluginAsync = async (app) => {
           permissions: { parts: ["viewCost"] },
         },
       });
+      const locale = parseDocumentLocaleQuery(req.query);
       const html = await renderReceiptHtml(
         app.prisma,
         job as unknown as Parameters<typeof renderReceiptHtml>[1],
         baseUrl,
         {
           hideCosts: !costPerm.success,
-          locale: req.locale,
+          locale,
         }
       );
 
@@ -83,6 +90,7 @@ export const receiptRoutes: FastifyPluginAsync = async (app) => {
           properties: { id: { type: "string" } },
           required: ["id"],
         },
+        querystring: documentLocaleQuerystringSchema,
       },
     },
     async (req, reply) => {
@@ -97,17 +105,8 @@ export const receiptRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const { appUrl: baseUrl } = resolveUrls();
-      const [settings, deliveredLog, costPerm] = await Promise.all([
+      const [settings, costPerm] = await Promise.all([
         findShopSettingsUnique(app.prisma),
-        app.prisma.auditLog.findFirst({
-          where: {
-            action: "STATUS_CHANGED",
-            jobId: job.id,
-            toValue: "DELIVERED",
-          },
-          orderBy: { createdAt: "asc" },
-          select: { createdAt: true },
-        }),
         req.server.auth.api.userHasPermission({
           body: {
             role: getRole(req),
@@ -116,18 +115,60 @@ export const receiptRoutes: FastifyPluginAsync = async (app) => {
         }),
       ]);
 
-      const data = buildJobReceiptEscPos(
+      const locale = parseDocumentLocaleQuery(req.query);
+      const data = await buildJobReceiptEscPos(
         settings,
         job as unknown as Parameters<typeof buildJobReceiptEscPos>[1],
         baseUrl,
         {
-          deliveredAt: deliveredLog?.createdAt ?? null,
+          deliveredAt: job.deliveredAt ?? null,
           hideCosts: !costPerm.success,
-          locale: req.locale,
+          locale,
         }
       );
       await sendEscPos(settings, data);
       return reply.send({ ok: true });
+    }
+  );
+
+  // Standalone A4 responsibility term for the loaned device — the document
+  // the customer signs at intake when a loaner goes out.
+  app.get(
+    "/:id/loaner-agreement",
+    {
+      preHandler: [requirePermission({ jobs: ["view"] })],
+      schema: {
+        tags: ["receipts"],
+        summary: "Loaner device responsibility term (A4 HTML)",
+        description:
+          "Optional locale chooses the language before signing; after signing, reprints stay frozen in the language the customer signed.",
+        params: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+        },
+        querystring: documentLocaleQuerystringSchema,
+      },
+    },
+    async (req, reply) => {
+      const paramParsed = jobIdParamSchema.safeParse(req.params);
+      if (!paramParsed.success) {
+        throw new AppError("VALIDATION_ERROR");
+      }
+      const { id } = paramParsed.data;
+      const job = await getJobById(app.prisma, id);
+      if (!job?.hasLoanerDevice) {
+        throw new AppError("JOB_NOT_FOUND");
+      }
+
+      const html = await renderLoanerAgreementHtml(
+        app.prisma,
+        job as unknown as Parameters<typeof renderLoanerAgreementHtml>[1],
+        { locale: parseDocumentLocaleQuery(req.query) }
+      );
+      return reply
+        .header("Content-Type", "text/html; charset=utf-8")
+        .send(html);
     }
   );
 
@@ -146,6 +187,7 @@ export const receiptRoutes: FastifyPluginAsync = async (app) => {
         querystring: {
           type: "object",
           properties: {
+            locale: documentLocaleQuerystringSchema.properties.locale,
             preview: { type: "string" },
           },
         },
@@ -182,7 +224,7 @@ export const receiptRoutes: FastifyPluginAsync = async (app) => {
         baseUrl,
         {
           hideCosts: !costPerm.success,
-          locale: req.locale,
+          locale: parseDocumentLocaleQuery(req.query),
           noAutoPrint: isPreview,
         }
       );

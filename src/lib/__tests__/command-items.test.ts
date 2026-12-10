@@ -39,6 +39,7 @@ function deps() {
     logout: vi.fn(),
     navigate: vi.fn(),
     openIntakeModal: vi.fn(),
+    pontoEnabled: true,
     role: "OWNER",
     signOut: vi.fn(),
   };
@@ -83,6 +84,58 @@ describe("buildCommands", () => {
     const commands = buildCommands({ ...deps(), role: "TECHNICIAN" });
     expect(commands.some((c) => c.labelKey === "auth_sign_out_instead")).toBe(
       true
+    );
+  });
+
+  it("hides /ponto when the module entitlement is off and there are no records", () => {
+    const on = buildCommands(deps());
+    expect(on.some((c) => c.to === "/ponto")).toBe(true);
+    const off = buildCommands({ ...deps(), pontoEnabled: false });
+    expect(off.some((c) => c.to === "/ponto")).toBe(false);
+  });
+
+  it("keeps the ACT export reachable when the entitlement expired but records exist", () => {
+    // Retenção legal de 5 anos: com o plano terminado, os registos de ponto
+    // continuam acessíveis pela paleta com o rótulo "Registos de ponto (ACT)".
+    const expired = buildCommands({
+      ...deps(),
+      pontoEnabled: false,
+      pontoHasRecords: true,
+    });
+    const entry = expired.find((c) => c.to === "/ponto");
+    expect(entry).toBeDefined();
+    expect(entry?.labelKey).toBe("ponto.act_nav_label");
+    const normal = buildCommands({ ...deps(), pontoHasRecords: true });
+    expect(normal.find((c) => c.to === "/ponto")?.labelKey).toBe(
+      "ponto.nav_label"
+    );
+  });
+
+  it("keeps the ACT label when cleanup is pending on top of the expired entitlement", () => {
+    // Cenário da revisão: módulo inativo + registos + fotografias por limpar.
+    // A limpeza pendente garante visibilidade, mas nunca devolve o rótulo
+    // normal — a página está em modo só leitura e a sidebar mostra ACT.
+    const pending = buildCommands({
+      ...deps(),
+      pontoEnabled: false,
+      pontoHasRecords: true,
+      pontoCleanupPending: true,
+    });
+    expect(pending.find((c) => c.to === "/ponto")?.labelKey).toBe(
+      "ponto.act_nav_label"
+    );
+  });
+
+  it("keeps /ponto visible with the ACT label when only cleanup is pending", () => {
+    // Sem registos, a entrada só sobrevive pela limpeza de fotografias —
+    // e mesmo aí o modo é só leitura, logo o rótulo é o da ACT.
+    const cleanupOnly = buildCommands({
+      ...deps(),
+      pontoEnabled: false,
+      pontoCleanupPending: true,
+    });
+    expect(cleanupOnly.find((c) => c.to === "/ponto")?.labelKey).toBe(
+      "ponto.act_nav_label"
     );
   });
 

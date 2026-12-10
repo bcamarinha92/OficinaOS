@@ -12,7 +12,7 @@ jobs:
     name: Package installer & publish release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Guard — package.json version must match the tag
         # Sem isto a v1.0.10 saiu a reportar "1.0.9": o update-check via a
@@ -30,10 +30,10 @@ jobs:
         run: |
           mkdir -p bundle/scripts
           cp INSTALAR.bat INICIAR.bat PARAR.bat ATUALIZAR.bat \
-             docker-compose.app.yml .env.example INSTALL.md bundle/
+             docker-compose.app.yml docker-compose.lan-https.yml .env.example INSTALL.md bundle/
           cp scripts/gerar-env.ps1 scripts/check-virtualization.ps1 \
-             scripts/db-backup.sh scripts/db-restore.sh \
-             scripts/db-restore-check.sh bundle/scripts/
+             scripts/db-backup.sh scripts/db-backup-remote.sh \
+             scripts/db-restore.sh scripts/db-restore-check.sh bundle/scripts/
           cd bundle && zip -r ../oficinaos-install.zip . && cd ..
 
       - name: Create GitHub release
@@ -43,16 +43,26 @@ jobs:
           # --draft: a release so vira "latest" quando TODOS os assets estiverem
           # publicados (job publish). Senao releases/latest/download/ apontava
           # para uma release sem o zip de update durante o build.
-          gh release create "${{ github.ref_name }}" oficinaos-install.zip \
-            --title "OficinaOS ${{ github.ref_name }}" \
-            --generate-notes --draft
+          # Notas: se existir CHANGELOG-<tag>.md no repo, passa a ser o corpo da
+          # release (e a base do post de Discord, truncado a 1600 chars no job
+          # publish); sem ele caem as notas auto-geradas.
+          notes_file="CHANGELOG-${{ github.ref_name }}.md"
+          if [ -f "$notes_file" ]; then
+            gh release create "${{ github.ref_name }}" oficinaos-install.zip \
+              --title "OficinaOS ${{ github.ref_name }}" \
+              --notes-file "$notes_file" --draft
+          else
+            gh release create "${{ github.ref_name }}" oficinaos-install.zip \
+              --title "OficinaOS ${{ github.ref_name }}" \
+              --generate-notes --draft
+          fi
 
   portable:
     name: Build portable Windows bundle (no Docker needed)
     runs-on: windows-latest
     needs: release
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
 
       - name: Install deps + build app (frontend + prisma client)
@@ -102,9 +112,9 @@ jobs:
           # falha aqui e os artefactos não saem).
           $dead = @(
             '@capacitor', '@electric-sql', '@prisma/query-plan-executor',
-            '@testing-library', '@types', '@babel', '@rolldown', '@vitest',
+            '@testing-library', '@types', '@rolldown', '@vitest',
             '@vitejs', '@biomejs', '@fontsource-variable',
-            'typescript', 'jsdom', 'lucide-react', 'jspdf', 'jspdf-autotable',
+            'typescript', 'jsdom', 'lucide-react', 'jspdf-autotable',
             'html2canvas', 'react', 'react-dom', 'react-router', 'react-i18next',
             'react-markdown', 'remark-gfm', 'rehype-highlight', 'highlight.js',
             'zustand', 'sonner', 'chart.js', 'vitest', 'vite', 'tailwindcss',
@@ -140,6 +150,14 @@ jobs:
           Remove-Item "$b\app\node_modules\.cache" -Recurse -Force -ErrorAction SilentlyContinue
           Copy-Item bun-tmp\bun-windows-x64\bun.exe "$b\bun\"
           Expand-Archive pg.zip "$b"
+          # Os binários EDB são MSVC e o zip não traz o redistributable. Num
+          # Windows limpo sem VC++ 2015-2022 o initdb/postgres nem carregam;
+          # app-local evita instalar um runtime global dentro do instalador.
+          foreach ($dll in @('vcruntime140.dll','vcruntime140_1.dll','msvcp140.dll')) {
+            $src = Join-Path "$env:SystemRoot\System32" $dll
+            if (-not (Test-Path $src)) { throw "VC++ runtime em falta no runner: $dll" }
+            Copy-Item $src (Join-Path "$b\pgsql\bin" $dll)
+          }
           Copy-Item scripts\portable\* "$b\"
           # `tar -a -cf` (bsdtar) fazia segfault 0xC0000005 a comprimir o
           # bundle — 3 releases seguidas morreram aqui aos ~80s de silêncio.
@@ -216,7 +234,7 @@ jobs:
             update-apply.ps1 update-apply.ps1.sha256 --clobber
 
       - name: Share bundle with the installer job
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: portable-bundle
           path: ${{ runner.temp }}/oficinaos-portable
@@ -230,9 +248,9 @@ jobs:
     runs-on: windows-latest
     needs: portable
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: portable-bundle
           path: installer/stage-tmp
@@ -256,35 +274,39 @@ jobs:
           robocopy installer\stage-tmp\pgsql "$s\pgsql" /E /NFL /NDL /NJH /NJS /NP | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "robocopy pgsql falhou: $LASTEXITCODE" }
           Copy-Item installer\setup-service.ps1, installer\backup.ps1, `
-            installer\recover-access.ps1, installer\OficinaOS.xml "$s\tools\"
+            installer\recover-access.ps1, installer\WinSW.NET4.xml "$s\tools\"
           # robocopy sai 1 em sucesso ("files copied") — resetar senão o step falha
           $global:LASTEXITCODE = 0
 
       - name: Download WinSW (service wrapper, .NET4 — corre em qualquer Windows)
         run: |
           Invoke-WebRequest "https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW.NET4.exe" `
-            -OutFile "installer\stage\tools\OficinaOS.exe"
-
-      - name: Compile tray app (.NET Framework 4 csc — sem deps)
-        run: |
-          $csc = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
-          & $csc /target:winexe /nologo `
-            /win32icon:"installer\OficinaOS.ico" `
-            /out:"installer\stage\tools\OficinaOSTray.exe" `
-            /r:System.Windows.Forms.dll /r:System.Drawing.dll `
-            installer\tray\OficinaOSTray.cs
-          if ($LASTEXITCODE -ne 0) { throw "csc falhou" }
+            -OutFile "installer\stage\tools\WinSW.NET4.exe"
 
       - name: Install Inno Setup 6
         run: choco install innosetup --no-progress -y
 
-      - name: Compile installer
+      - name: Compile tray app + installer and verify version metadata
+        run: .\installer\build-windows.ps1 -Version "${{ github.ref_name }}" -SourceDir "stage"
+
+      - name: Generate winget manifest for this release
         run: |
-          $v = "${{ github.ref_name }}".TrimStart('v')
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" `
-            "/DMyAppVersion=$v" "/DSourceDir=stage" `
-            /Q installer\oficinaos.iss
-          if ($LASTEXITCODE -ne 0) { throw "ISCC falhou" }
+          .\installer\New-WingetManifest.ps1 -Version "${{ github.ref_name }}" `
+            -InstallerPath "dist\OficinaOS-Setup.exe" -OutputDir "dist\winget"
+
+      - name: Scan executables with VirusTotal (non-blocking)
+        continue-on-error: true
+        env:
+          VIRUSTOTAL_API_KEY: ${{ secrets.VIRUSTOTAL_API_KEY }}
+        run: |
+          .\installer\virustotal-scan.ps1 -InstallerPath "dist\OficinaOS-Setup.exe" -StageDir "installer\stage"
+
+      - name: Upload winget manifest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: winget-manifest-${{ github.ref_name }}
+          path: dist/winget/
+          retention-days: 30
 
       - name: Upload to release
         env:
@@ -309,3 +331,134 @@ jobs:
         # sem checkout neste job — -R resolve o repo senao gh falha com
         # "not a git repository"
         run: gh release edit "${{ github.ref_name }}" --draft=false -R "${{ github.repository }}"
+
+      - name: Announce on Discord #updates
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DISCORD_UPDATES_WEBHOOK: ${{ secrets.DISCORD_UPDATES_WEBHOOK }}
+        # O anuncio nao pode falhar o release — continua mesmo se o webhook
+        # ou a API do Discord estiver em baixo.
+        continue-on-error: true
+        run: |
+          notes=$(gh release view "${{ github.ref_name }}" -R "${{ github.repository }}" \
+            --json body -q .body)
+          # Corte por caracteres, nao bytes: `head -c` podia partir um
+          # multibyte UTF-8 a meio e o Discord mostrava U+FFFD.
+          notes=${notes:0:1600}
+          content=$(printf '## %s — novo release\n\n%s\n\nDownload: https://github.com/%s/releases/tag/%s' \
+            "${{ github.ref_name }}" "$notes" "${{ github.repository }}" "${{ github.ref_name }}")
+          jq -n --arg c "$content" '{content: $c}' | \
+            curl -fsS -X POST -H 'Content-Type: application/json' -d @- "$DISCORD_UPDATES_WEBHOOK"
+
+  demo-pin:
+    name: Open PR pinning the demo to the new release
+    runs-on: ubuntu-latest
+    needs: publish
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Bump compose.demo.yaml pin and open PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"   # imagem é semver sem o "v" (1.0.27, não v1.0.27)
+
+          # Só versões estáveis: uma tag de prerelease (v1.0.27-rc1) não pode
+          # pinar a demo pública numa imagem não-final — e o sufixo partia a
+          # extração [0-9.] em corridas futuras.
+          case "$version" in
+            *[!0-9.]*) echo "tag não-estável ($version) — a demo só segue versões finais"; exit 0 ;;
+          esac
+
+          branch="demo-pin/v${version}"
+
+          # Idempotente: se já há PR aberta deste branch, não faz nada —
+          # re-correr o workflow não pode duplicar nem reescrever a PR.
+          # «Não há PR» é o único resultado que deixa avançar: qualquer erro
+          # da API (rede, auth, rate-limit) PARA o job — seguir em frente com
+          # a API em baixo ia falhar o push/create mais à frente ou, pior,
+          # duplicar trabalho por informação em falta.
+          pr_state=""
+          if pr_state=$(gh pr view "$branch" -R "${{ github.repository }}" --json state -q .state 2>/tmp/demo-pin-gh-err); then
+            if [ "$pr_state" = "OPEN" ]; then
+              echo "PR do pin $version já existe — nada a fazer"
+              exit 0
+            fi
+          else
+            if grep -qi "no pull requests found" /tmp/demo-pin-gh-err; then
+              echo "sem PR aberta do branch — a criar"
+            else
+              echo "::error::gh pr view falhou por razão que não «sem PR» — a parar:"; cat /tmp/demo-pin-gh-err
+              exit 1
+            fi
+          fi
+
+          current=$(grep -oP 'image: ghcr\.io/braindeadpt/oficinaos:\K[0-9A-Za-z.+-]+' compose.demo.yaml | head -1)
+          if [ "$current" = "$version" ]; then
+            echo "pin já está em $version — nada a fazer"
+            exit 0
+          fi
+
+          sed -i "s|image: ghcr.io/braindeadpt/oficinaos:${current}|image: ghcr.io/braindeadpt/oficinaos:${version}|" compose.demo.yaml
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add compose.demo.yaml
+          git commit -m "chore(demo): pina a imagem da demo na v${version}"
+          # --force é seguro aqui: o branch é exclusivo da automação e por
+          # versão, e cada corrida gera um commit com hash diferente (timestamp)
+          # mesmo com conteúdo idêntico — sem force, uma corrida que falhe depois
+          # do push mas antes do gh pr create bloqueava todos os re-runs com
+          # non-fast-forward.
+          git push -u origin "$branch" --force
+
+          # A criação pode ser recusada pela definição do repo para Actions.
+          # Nesse caso o branch já está no origin e o resumo aponta a abertura
+          # manual; outros erros continuam a falhar o job.
+          if ! gh pr create -R "${{ github.repository }}" \
+            --title "chore(demo): pina a imagem da demo na v${version}" \
+            --body "$(cat <<'PRBODY'
+          ## Resumo
+
+          PR automática aberta pelo workflow de release: a imagem da demo em `compose.demo.yaml` passa a apontar para a versão acabada de publicar.
+
+          ## CI não arrancou? Fecha e reabre esta PR
+
+          As PRs criadas pelo `GITHUB_TOKEN` do Actions não disparam workflows (regra do GitHub contra recursão). Depois de aberta, **fechar e reabrir** a PR força a corrida do CI. Se a definição do repo «Allow GitHub Actions to create and approve pull requests» estiver desligada, o workflow não cria esta PR automaticamente: deixa o branch pushed e escreve no resumo do job a ligação `compare/main...<branch>?expand=1` e o comando `gh pr create` para abertura manual no próprio repositório.
+
+          ## Depois do merge
+
+          A demo não se atualiza sozinha — o deploy é um passo operacional documentado no runbook interno da demo (documento privado de operações).
+          PRBODY
+          )" >/tmp/demo-pin-pr-create-out 2>/tmp/demo-pin-pr-create-err; then
+            if grep -qi "not permitted to create or approve pull requests" /tmp/demo-pin-pr-create-err; then
+              manual_pr_url="https://github.com/${{ github.repository }}/compare/main...${branch}?expand=1"
+              manual_pr_command="gh pr create -R ${{ github.repository }} --base main --head ${branch}"
+              echo "::notice::GitHub recusou a criação do PR pelo Actions; branch ${branch} pushed para abertura manual"
+              {
+                echo "## PR do pin da demo — abertura manual"
+                echo ""
+                echo "O GitHub recusou a criação automática pelo Actions, mas o branch \`${branch}\` já foi pushed."
+                echo ""
+                echo "[Abrir a PR do pin da demo neste repositório](${manual_pr_url})"
+                echo ""
+                echo "\`${manual_pr_url}\`"
+                echo ""
+                echo "Ou por CLI:"
+                echo ""
+                echo "\`${manual_pr_command}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::gh pr create falhou por razão que não a recusa de PRs pelo Actions — a parar:"
+            cat /tmp/demo-pin-pr-create-out /tmp/demo-pin-pr-create-err
+            exit 1
+          fi
+          cat /tmp/demo-pin-pr-create-out

@@ -1,11 +1,14 @@
+import { LANGUAGES } from "@shared/constants/languages";
 import { Role } from "@shared/constants/roles";
 import { AppError, throwIfError } from "@shared/errors/app-error.js";
+import { loanerAgreementMatches } from "@shared/loaner-agreement-document.js";
 import {
   addJobNoteSchema,
   addJobPartSchema,
   addJobRepairSchema,
   addWaitingPartSchema,
   createJobSchema,
+  issueInvoiceSchema,
   jobListQuerySchema,
   photoStageQuerySchema,
   transitionStatusSchema,
@@ -13,12 +16,12 @@ import {
 } from "@shared/schemas/job.schema";
 import { paymentOnDeliverySchema } from "@shared/schemas/payment.schema";
 import { sendQuoteSchema } from "@shared/schemas/quote.schema";
-import type { FastifyPluginAsync } from "fastify";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { resolveUrls } from "../config/env.js";
 import { requirePermission } from "../middlewares/rbac.js";
 import { issueInvoiceForJob } from "../services/invoicing.service.js";
 import {
-  computeMargin,
+  type AssignAccess,
   create as createJob,
   getById as getJobById,
   getJobHistory,
@@ -54,6 +57,12 @@ import {
   add as addWaitingPart,
   remove as removeWaitingPart,
 } from "../services/job-waiting-parts.service.js";
+import {
+  attachLoanerSignature,
+  createLoanerSignatureSession,
+  getLoanerAgreementPreview,
+} from "../services/loaner-signature.service.js";
+import { jobMargin } from "../services/margin.service.js";
 import { notify } from "../services/notification-dispatch.js";
 import {
   clearPaymentOnDelivery,
@@ -64,16 +73,72 @@ import {
   unpublishJobPortal,
 } from "../services/portal.service.js";
 import { renderReceiptHtml } from "../services/receipt.service.js";
-import { codeLockout } from "../utils/code-lockout.js";
+import { createCodeLockout } from "../utils/code-lockout.js";
+import {
+  canViewCustomerPersonalData,
+  projectCustomerRelation,
+} from "../utils/customer-personal-data.js";
 import { getRole, getUserId } from "../utils/request.js";
 import { resolveZodErrors } from "../utils/resolve-validation-messages.js";
 
 const JOB_CODE_RE = /^[A-Za-z0-9-]+$/;
 const PHONE4_RE = /^\d{4}$/;
 
+/** Optional `locale` in a request body — only a supported app language wins. */
+function requestedLocale(body: unknown): string | null {
+  const locale = (body as { locale?: unknown } | undefined)?.locale;
+  return typeof locale === "string" &&
+    (LANGUAGES as readonly string[]).includes(locale)
+    ? locale
+    : null;
+}
+
+async function resolveAssignAccess(req: FastifyRequest): Promise<AssignAccess> {
+  const role = getRole(req);
+  const [assign, selfAssign] = await Promise.all([
+    req.server.auth.api.userHasPermission({
+      body: { role, permissions: { jobs: ["assign"] } },
+    }),
+    req.server.auth.api.userHasPermission({
+      body: { role, permissions: { jobs: ["selfAssign"] } },
+    }),
+  ]);
+  return { canAssign: assign.success, canSelfAssign: selfAssign.success };
+}
+
+function stripUnitCostAtUse<T>(value: T, allowed: boolean): T {
+  if (allowed) {
+    return value;
+  }
+  const { unitCostAtUse: _unitCostAtUse, ...rest } = value as Record<
+    string,
+    unknown
+  >;
+  return rest as T;
+}
+
+function stripJobPartCosts<T>(job: T, allowed: boolean): T {
+  const partsUsed = (job as { partsUsed?: unknown }).partsUsed;
+  if (allowed || !Array.isArray(partsUsed)) {
+    return job;
+  }
+  return {
+    ...job,
+    partsUsed: partsUsed.map((part) => stripUnitCostAtUse(part, false)),
+  };
+}
+
 // biome-ignore lint/suspicious/useAwait: FastifyPluginAsync requires async
 export const jobRoutes: FastifyPluginAsync = async (app) => {
+  const codeLockout = createCodeLockout(app.prisma);
   app.addHook("preHandler", requirePermission({ jobs: ["view"] }));
+
+  async function canViewCost(req: FastifyRequest): Promise<boolean> {
+    const result = await app.auth.api.userHasPermission({
+      body: { role: getRole(req), permissions: { parts: ["viewCost"] } },
+    });
+    return result.success;
+  }
 
   // Public: no auth — used by customer self-tracking page.
   // `config.public` is what actually bypasses the requirePermission hook
@@ -114,7 +179,7 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
       // biome-ignore lint/style/noNonNullAssertion: validated above
       const phone4Str = phone4!;
 
-      if (codeLockout.isLocked(codeStr)) {
+      if (await codeLockout.isLocked(codeStr)) {
         throw new AppError("JOB_NOT_FOUND");
       }
 
@@ -123,11 +188,11 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         throw new AppError("JOB_NOT_FOUND");
       }
       if (!result.job) {
-        codeLockout.trackFailure(codeStr);
+        await codeLockout.trackFailure(codeStr);
         throw new AppError("JOB_NOT_FOUND");
       }
 
-      codeLockout.clear(codeStr);
+      await codeLockout.clear(codeStr);
       return reply.send(result.job);
     },
   });
@@ -168,7 +233,7 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
       // biome-ignore lint/style/noNonNullAssertion: validated above
       const phone4Str = phone4!;
 
-      if (codeLockout.isLocked(codeStr)) {
+      if (await codeLockout.isLocked(codeStr)) {
         throw new AppError("JOB_NOT_FOUND");
       }
 
@@ -177,17 +242,17 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         throw new AppError("JOB_NOT_FOUND");
       }
       if (!result.job) {
-        codeLockout.trackFailure(codeStr);
+        await codeLockout.trackFailure(codeStr);
         throw new AppError("JOB_NOT_FOUND");
       }
 
-      codeLockout.clear(codeStr);
+      await codeLockout.clear(codeStr);
       const { appUrl: baseUrl } = resolveUrls();
       const html = await renderReceiptHtml(
         app.prisma,
         result.job as Parameters<typeof renderReceiptHtml>[1],
         baseUrl,
-        { locale: req.locale }
+        {}
       );
       return reply
         .header("Content-Type", "text/html; charset=utf-8")
@@ -214,7 +279,12 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
       if (!job) {
         throw new AppError("JOB_NOT_FOUND");
       }
-      return reply.send(job);
+      return reply.send(
+        projectCustomerRelation(
+          stripJobPartCosts(job, await canViewCost(req)),
+          await canViewCustomerPersonalData(req)
+        )
+      );
     }
   );
 
@@ -252,7 +322,13 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         });
       }
       const result = await listJobs(app.prisma, parsed.data);
-      return reply.send(result);
+      const canViewPersonal = await canViewCustomerPersonalData(req);
+      return reply.send({
+        ...result,
+        jobs: result.jobs.map((job) =>
+          projectCustomerRelation(job, canViewPersonal)
+        ),
+      });
     }
   );
 
@@ -275,17 +351,40 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
       if (!job) {
         throw new AppError("JOB_NOT_FOUND");
       }
-      const marginResult = await req.server.auth.api.userHasPermission({
-        body: {
-          role: getRole(req),
-          permissions: { reports: ["viewMargin"] },
-        },
-      });
+      // A stored signature only counts while the job still produces the
+      // document the customer signed — the print applies the same rule, so
+      // the badge must not claim "signed" over drifted content.
+      const loanerSignatureValid = Boolean(
+        job.loanerAgreementSignatureDataUrl &&
+          loanerAgreementMatches(job.loanerAgreementSnapshot, job)
+      );
+      const [marginResult, canViewPersonal] = await Promise.all([
+        req.server.auth.api.userHasPermission({
+          body: {
+            role: getRole(req),
+            permissions: { parts: ["viewCost"] },
+          },
+        }),
+        canViewCustomerPersonalData(req),
+      ]);
       if (marginResult.success) {
-        const margin = computeMargin(job);
-        return reply.send({ ...job, margin });
+        const margin = await jobMargin(app.prisma, job);
+        return reply.send(
+          projectCustomerRelation(
+            { ...job, loanerSignatureValid, margin },
+            canViewPersonal
+          )
+        );
       }
-      return reply.send(job);
+      return reply.send(
+        projectCustomerRelation(
+          {
+            ...stripJobPartCosts(job, false),
+            loanerSignatureValid,
+          },
+          canViewPersonal
+        )
+      );
     }
   );
 
@@ -371,7 +470,14 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
-      return reply.status(201).send(result);
+      return reply
+        .status(201)
+        .send(
+          projectCustomerRelation(
+            result,
+            await canViewCustomerPersonalData(req)
+          )
+        );
     }
   );
 
@@ -402,12 +508,27 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         });
       }
       const userId = getUserId(req);
-      const result = await updateJob(app.prisma, id, parsed.data, userId);
+      const assignAccess =
+        parsed.data.technicianId === undefined
+          ? undefined
+          : await resolveAssignAccess(req);
+      const result = await updateJob(
+        app.prisma,
+        id,
+        parsed.data,
+        userId,
+        assignAccess
+      );
       if (!result) {
         throw new AppError("JOB_NOT_FOUND");
       }
       throwIfError(result);
-      return reply.send(result);
+      return reply.send(
+        projectCustomerRelation(
+          stripJobPartCosts(result, await canViewCost(req)),
+          await canViewCustomerPersonalData(req)
+        )
+      );
     }
   );
 
@@ -446,6 +567,19 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
       if (!permCheck.success) {
         throw new AppError("FORBIDDEN_STATUS_TRANSITION");
       }
+      // A handover payment inside the transition needs the same permission
+      // as recording it standalone — status rights alone must not collect money.
+      if (parsed.data.payment) {
+        const payPerm = await app.auth.api.userHasPermission({
+          body: {
+            role: getRole(req),
+            permissions: { payments: ["create"] },
+          },
+        });
+        if (!payPerm.success) {
+          throw new AppError("FORBIDDEN");
+        }
+      }
 
       const userId = getUserId(req);
       const notifyCtx = { prisma: app.prisma, wsBroadcast: app.wsBroadcast };
@@ -456,6 +590,8 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         userId,
         notifyCtx,
         {
+          loanerReturned: parsed.data.loanerReturned,
+          payment: parsed.data.payment,
           requestingRole: getRole(req),
           reason: parsed.data.reason,
           actualLaborHours: parsed.data.actualLaborHours ?? undefined,
@@ -472,7 +608,12 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         });
       }
       throwIfError(result);
-      return reply.send(result);
+      return reply.send(
+        projectCustomerRelation(
+          stripJobPartCosts(result, await canViewCost(req)),
+          await canViewCustomerPersonalData(req)
+        )
+      );
     }
   );
 
@@ -536,7 +677,14 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
     },
     async (req, reply) => {
       const { id } = req.params as { id: string };
-      const issued = await issueInvoiceForJob(app.prisma, id, app.log);
+      const parsed = issueInvoiceSchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        throw new AppError("VALIDATION_ERROR");
+      }
+      const issued = await issueInvoiceForJob(app.prisma, id, app.log, {
+        ...parsed.data,
+        userId: (req as { user?: { id?: string } }).user?.id,
+      });
       return reply.status(201).send(issued);
     }
   );
@@ -723,7 +871,9 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
         throw new AppError("JOB_NOT_FOUND");
       }
       throwIfError(result);
-      return reply.status(201).send(result);
+      return reply
+        .status(201)
+        .send(stripUnitCostAtUse(result, await canViewCost(req)));
     }
   );
 
@@ -986,6 +1136,100 @@ export const jobRoutes: FastifyPluginAsync = async (app) => {
       const { id } = req.params as { id: string };
       await unpublishJobPortal(app.prisma, id, req.log);
       return reply.status(204).send();
+    }
+  );
+
+  // Loaner agreement signing — the term is a separate document from the
+  // intake ficha. Creating the session freezes the canonical agreement the
+  // server built from the job; attaching moves the signature, document hash
+  // and snapshot onto the job once the job still produces that same
+  // document (a swapped unit or edited note turns it SIGNATURE_STALE).
+  app.post(
+    "/:id/loaner-signature-session",
+    {
+      schema: {
+        tags: ["jobs"],
+        summary: "Create a signing session for the loaner agreement",
+        params: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+        },
+      },
+      preHandler: [requirePermission({ jobs: ["edit"] })],
+    },
+    async (req, reply) => {
+      const { id } = req.params as { id: string };
+      // The app language wins over the browser's Accept-Language — staff
+      // serve customers in the shop's language, not their own.
+      const locale = requestedLocale(req.body);
+      const result = await createLoanerSignatureSession(
+        app.prisma,
+        id,
+        locale,
+        req.log
+      );
+      return reply.send(result);
+    }
+  );
+
+  // In-person signing preview — the exact canonical document the customer
+  // is about to sign, so the staff screen can show the terms first.
+  app.get(
+    "/:id/loaner-agreement-preview",
+    {
+      schema: {
+        tags: ["jobs"],
+        summary: "Preview the loaner agreement document for a job",
+        params: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+        },
+      },
+      preHandler: [requirePermission({ jobs: ["edit"] })],
+    },
+    async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const locale = requestedLocale(req.query);
+      const preview = await getLoanerAgreementPreview(app.prisma, id, locale);
+      return reply.send(preview);
+    }
+  );
+
+  app.post(
+    "/:id/loaner-signature",
+    {
+      schema: {
+        tags: ["jobs"],
+        summary: "Attach a signed loaner agreement session to the job",
+        params: {
+          type: "object",
+          properties: { id: { type: "string" } },
+          required: ["id"],
+        },
+      },
+      preHandler: [requirePermission({ jobs: ["edit"] })],
+    },
+    async (req, reply) => {
+      const { id } = req.params as { id: string };
+      const body = req.body as
+        | { locale?: unknown; signatureDataUrl?: unknown; token?: unknown }
+        | undefined;
+      const result = await attachLoanerSignature(
+        app.prisma,
+        id,
+        {
+          signatureDataUrl:
+            typeof body?.signatureDataUrl === "string"
+              ? body.signatureDataUrl
+              : undefined,
+          token: typeof body?.token === "string" ? body.token : undefined,
+        },
+        requestedLocale(req.body),
+        getUserId(req)
+      );
+      return reply.send(result);
     }
   );
 };

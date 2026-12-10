@@ -1,8 +1,10 @@
 /**
- * Evolution API (v2) — transporte WhatsApp local do módulo Pro
- * "whatsapp-bot". Corre num container na LAN da loja (Baileys /
- * WhatsApp Web multi-device); não é a API oficial Meta e pode resultar
- * em ban do número — daí o disclaimer obrigatório antes de ativar.
+ * Evolution API (v2) — transporte WhatsApp local Pro. Corre num
+ * container na LAN da loja (Baileys / WhatsApp Web multi-device); não é
+ * a API oficial Meta e pode resultar em ban do número — daí o
+ * disclaimer obrigatório antes de ativar. Decisão 2026-11-23: toda a
+ * mensagem WhatsApp é Pro — este transporte exige o módulo
+ * "whatsapp-bot" como os restantes (Meta local + relay cloud).
  *
  * Contrato validado com evoapicloud/evolution-api:v2.3.6:
  *   POST /instance/create            → cria instância (qrcode, hash)
@@ -14,6 +16,7 @@
  * instância). syncFullHistory=false — nunca guardamos histórico.
  */
 import { assertNotDemoMode } from "../lib/demo.js";
+import { isModuleEnabled } from "../utils/modules.js";
 
 export interface EvolutionConfig {
   apiKey: string;
@@ -69,8 +72,28 @@ function toDigits(phone: string): string {
 export async function sendEvolutionText(
   config: EvolutionConfig,
   to: string,
-  text: string
-): Promise<{ error?: string; success: boolean }> {
+  text: string,
+  settings: {
+    cloudEntitlements?: unknown;
+    cloudSyncedAt?: Date | null;
+  } | null
+): Promise<{
+  error?: string;
+  messageId?: string;
+  success: boolean;
+  uncertain?: boolean;
+}> {
+  // Demo bloqueia qualquer saída antes de se olhar para o entitlement.
+  assertNotDemoMode();
+  // Defesa em profundidade: o resolve já gateia o canal, mas uma
+  // revogação entre a resolução e o envio não passa — sem o módulo
+  // "whatsapp-bot" fresco não sai texto pela Evolution.
+  if (!isModuleEnabled(settings, "whatsapp-bot")) {
+    return {
+      error: "Módulo whatsapp-bot não está ativo (OficinaOS Pro)",
+      success: false,
+    };
+  }
   const res = await evoFetch(
     config.baseUrl,
     config.apiKey,
@@ -81,13 +104,87 @@ export async function sendEvolutionText(
     }
   );
   if (!res) {
-    return { error: "Evolution API inacessível", success: false };
+    // Sem resposta HTTP não há como saber se a Evolution aceitou o texto
+    // antes do timeout/reset. O caller tem de tratar isto separado de uma
+    // rejeição confirmada: repetir cegamente pode duplicar a mensagem.
+    return {
+      error: "Evolution API inacessível",
+      success: false,
+      uncertain: true,
+    };
   }
   if (!res.ok) {
     const msg =
       (res.body as { response?: { message?: string[] } } | null)?.response
         ?.message?.[0] ?? (res.body as { message?: string } | null)?.message;
     return { error: msg ?? `Evolution API ${res.status}`, success: false };
+  }
+  // O key.id permite correlacionar um reply-quote inbound (stanzaId)
+  // com a mensagem enviada — livro de ponto.
+  const messageId = (res.body as { key?: { id?: string } } | null)?.key?.id;
+  return { ...(messageId ? { messageId } : {}), success: true };
+}
+
+/** Presença "a escrever…" antes da resposta do bot (§5.7) — best-effort. */
+export async function sendEvolutionPresence(
+  config: EvolutionConfig,
+  to: string,
+  delayMs: number
+): Promise<void> {
+  await evoFetch(
+    config.baseUrl,
+    config.apiKey,
+    `/chat/sendPresence/${config.instance}`,
+    {
+      body: {
+        number: toDigits(to),
+        options: { delay: delayMs, presence: "composing" },
+      },
+      method: "POST",
+    }
+  );
+}
+
+/**
+ * Header que transporta o segredo do webhook inbound — a Evolution
+ * aceita `headers` custom no /webhook/set e reenvia-os em cada POST.
+ * O token nunca vai no path: em HTTP remoto (domínio público) um path
+ * com segredo é sniffável em trânsito; o header mantém-se igual de
+ * exposto em claro, por isso hosts públicos são sempre registados em
+ * HTTPS (ver tryRegisterEvolutionWebhook). A rota legada
+ * /inbound/:token continua aceite para webhooks já registados.
+ */
+export const EVOLUTION_WEBHOOK_TOKEN_HEADER = "x-oficinaos-webhook-token";
+
+/**
+ * Regista o webhook inbound na instância — a Evolution passa a POSTar
+ * MESSAGES_UPSERT ao callback (§5.7). webhookByEvents: false porque a
+ * rota recebe o envelope completo e filtra o evento.
+ */
+export async function setEvolutionWebhook(
+  config: EvolutionConfig,
+  callback: { headers?: Record<string, string>; url: string }
+): Promise<{ error?: string; success: boolean }> {
+  const res = await evoFetch(
+    config.baseUrl,
+    config.apiKey,
+    `/webhook/set/${config.instance}`,
+    {
+      body: {
+        webhook: {
+          enabled: true,
+          events: ["MESSAGES_UPSERT"],
+          url: callback.url,
+          webhookBase64: false,
+          webhookByEvents: false,
+          ...(callback.headers ? { headers: callback.headers } : {}),
+        },
+      },
+      method: "POST",
+    }
+  );
+  if (!res?.ok) {
+    return { error: "Evolution recusou o webhook", success: false };
   }
   return { success: true };
 }

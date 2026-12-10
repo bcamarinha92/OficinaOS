@@ -100,9 +100,22 @@ export async function createAndSendQuote(
 export interface QuoteRespondInput {
   code: string;
   decision: "approve" | "reject";
+  /** Id da mensagem inbound que originou a decisão — gravado na auditoria
+   *  para que o retry dessa mesma mensagem nunca possa decidir outro
+   *  orçamento (a decisão compromete dinheiro do cliente). Ausente nos
+   *  caminhos que não nascem de uma mensagem (portal, página pública). */
+  inboundMessageId?: string;
   note?: string;
   phone4: string;
   quoteId: string;
+  /** Posse da geração diferida no momento da gravação. A decisão só é
+   *  commitada se a sequência ainda pertencer ao worker que a compôs. */
+  sequenceAuthority?: {
+    cancelVersion: number;
+    claimToken: string;
+    generation: number;
+    sequenceId: string;
+  };
 }
 
 export interface QuoteRespondResult {
@@ -113,6 +126,8 @@ export interface QuoteRespondResult {
     | "QUOTE_ALREADY_RESPONDED";
   jobExists: boolean;
   quote?: JobQuote;
+  /** A geração diferida perdeu autoridade antes da gravação; nada foi aplicado. */
+  sequenceAuthorityLost?: boolean;
 }
 
 export async function respondToQuote(
@@ -150,14 +165,71 @@ export async function respondToQuote(
 
   // Guard against a concurrent resend/response: only flip the row if it is
   // still SENT. A zero count means we lost the race — re-read to report the
-  // real outcome instead of double-recording.
-  const { count } = await recordQuoteResponse(
-    prisma,
-    quote.id,
-    newStatus,
-    input.note ?? null
-  );
-  if (count === 0) {
+  // real outcome instead of double-recording. Update + re-read + audit são
+  // UMA transação: se a auditoria falhar a decisão não fica gravada sem
+  // registo — quem chamou vê o erro e pode tentar de novo com o orçamento
+  // ainda SENT (antes, o update commitava sozinho e o retry encontrava
+  // ALREADY_RESPONDED sem a auditoria nem a confirmação terem saído).
+  const txResult = await prisma.$transaction(async (tx) => {
+    if (input.sequenceAuthority) {
+      const authority = input.sequenceAuthority;
+      await tx.$executeRaw`SELECT "id" FROM "bot_ai_reply_sequences" WHERE "id" = ${authority.sequenceId} FOR UPDATE`;
+      const sequence = await tx.botAiReplySequence.findUnique({
+        select: { claimToken: true, generation: true, status: true },
+        where: { id: authority.sequenceId },
+      });
+      if (
+        !sequence ||
+        sequence.status !== "PROCESSING" ||
+        sequence.claimToken !== authority.claimToken ||
+        sequence.generation !== authority.generation
+      ) {
+        return {
+          applied: false as const,
+          sequenceAuthorityLost: true as const,
+        };
+      }
+    }
+    const { count } = await recordQuoteResponse(
+      tx,
+      quote.id,
+      newStatus,
+      input.note ?? null
+    );
+    if (count === 0) {
+      return { applied: false as const };
+    }
+    const updatedQuote = (await findQuoteForJob(tx, job.id, quote.id)) ?? quote;
+    await createAuditLog(tx, {
+      action: AuditAction.QUOTE_RESPONDED,
+      jobId: job.id,
+      toValue: newStatus,
+      note: input.note,
+      metadata: {
+        quoteId: quote.id,
+        version: quote.version,
+        decision: input.decision,
+        ...(input.inboundMessageId
+          ? { inboundMessageId: input.inboundMessageId }
+          : {}),
+        ...(input.sequenceAuthority
+          ? {
+              botAiSequenceCancelVersion: input.sequenceAuthority.cancelVersion,
+              botAiSequenceGeneration: input.sequenceAuthority.generation,
+              botAiSequenceId: input.sequenceAuthority.sequenceId,
+            }
+          : {}),
+      },
+      // The customer has no account; attribute the event to the job's creator
+      // so the audit row still satisfies the required userId.
+      userId: job.createdById,
+    });
+    return { applied: true as const, updatedQuote };
+  });
+  if (!txResult.applied) {
+    if (txResult.sequenceAuthorityLost) {
+      return { jobExists: true, sequenceAuthorityLost: true };
+    }
     const current = await findQuoteForJob(prisma, job.id, quote.id);
     if (current?.status === QuoteStatus.SUPERSEDED) {
       return { error: "QUOTE_SUPERSEDED", jobExists: true };
@@ -165,22 +237,7 @@ export async function respondToQuote(
     return { error: "QUOTE_ALREADY_RESPONDED", jobExists: true };
   }
 
-  const updated = (await findQuoteForJob(prisma, job.id, quote.id)) ?? quote;
-
-  await createAuditLog(prisma, {
-    action: AuditAction.QUOTE_RESPONDED,
-    jobId: job.id,
-    toValue: newStatus,
-    note: input.note,
-    metadata: {
-      quoteId: quote.id,
-      version: quote.version,
-      decision: input.decision,
-    },
-    // The customer has no account; attribute the event to the job's creator
-    // so the audit row still satisfies the required userId.
-    userId: job.createdById,
-  });
+  const updated = txResult.updatedQuote;
 
   notify(notifyCtx, {
     context: {

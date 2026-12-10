@@ -10,6 +10,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { useCan } from "@/hooks/use-can";
+import { useCurrencySymbol } from "@/hooks/use-format-currency";
 import { useModalEffects } from "@/hooks/use-modal-effects";
 import api from "@/lib/api";
 
@@ -20,6 +22,8 @@ interface SupplierOption {
 
 interface AddPartFormData {
   category: PartCategoryType | "";
+  code: string;
+  costPrice: string;
   defaultPrice: string;
   isActive: boolean;
   listedOnline: boolean;
@@ -34,8 +38,15 @@ interface AddPartFormData {
 
 export type AddPartSubmitData = Omit<
   AddPartFormData,
-  "defaultPrice" | "reorderLevel" | "stockQuantity" | "supplierId"
+  | "code"
+  | "costPrice"
+  | "defaultPrice"
+  | "reorderLevel"
+  | "stockQuantity"
+  | "supplierId"
 > & {
+  code?: string;
+  costPrice?: number | null;
   defaultPrice: number;
   reorderLevel: number;
   stockQuantity?: number;
@@ -50,12 +61,18 @@ interface AddPartModalProps {
 }
 
 const CATEGORIES: PartCategoryType[] = Object.values(PartCategory);
-const PRICE_REGEX = /^\d*\.?\d{0,2}$/;
+const PRICE_REGEX = /^\d*([.,]\d{0,2})?$/;
 const INT_REGEX = /^\d{0,6}$/;
+
+function parseAmount(raw: string): number {
+  return Number.parseFloat(raw.replace(",", "."));
+}
 
 const INITIAL_FORM: AddPartFormData = {
   name: "",
+  code: "",
   category: "",
+  costPrice: "",
   defaultPrice: "",
   supplier: "",
   supplierId: "",
@@ -72,9 +89,13 @@ function isDirty(
   if (editingPart) {
     return (
       form.name !== editingPart.name ||
+      form.code !== editingPart.code ||
       form.category !== editingPart.category ||
-      Number.parseFloat(form.defaultPrice) !==
-        Number(editingPart.defaultPrice) ||
+      parseAmount(form.defaultPrice) !== Number(editingPart.defaultPrice) ||
+      form.costPrice !==
+        (editingPart.costPrice === null || editingPart.costPrice === undefined
+          ? ""
+          : String(editingPart.costPrice)) ||
       form.supplier !== (editingPart.supplier ?? "") ||
       form.supplierId !== (editingPart.supplierId ?? "") ||
       form.isActive !== editingPart.isActive ||
@@ -84,6 +105,7 @@ function isDirty(
   }
   return (
     form.name !== INITIAL_FORM.name ||
+    form.code !== INITIAL_FORM.code ||
     form.category !== INITIAL_FORM.category ||
     form.defaultPrice !== INITIAL_FORM.defaultPrice ||
     form.supplier !== INITIAL_FORM.supplier ||
@@ -95,11 +117,28 @@ function isDirty(
   );
 }
 
+function changedCostPrice(
+  isEditing: boolean,
+  rawCost: string,
+  editingPart: PartsCatalog | null | undefined
+): number | null | undefined {
+  if (!isEditing) {
+    return;
+  }
+  const submittedCost = rawCost.trim() === "" ? null : parseAmount(rawCost);
+  const originalCost =
+    editingPart?.costPrice === null || editingPart?.costPrice === undefined
+      ? null
+      : Number(editingPart.costPrice);
+  return submittedCost === originalCost ? undefined : submittedCost;
+}
+
 export default function AddPartModal({
   editingPart,
   onClose,
   onSubmit,
 }: AddPartModalProps) {
+  const currencyLabel = useCurrencySymbol();
   const { t } = useTranslation();
   const dialogRef = useRef<HTMLDivElement>(null);
 
@@ -109,7 +148,12 @@ export default function AddPartModal({
     if (editingPart) {
       return {
         name: editingPart.name,
+        code: editingPart.code,
         category: editingPart.category as PartCategoryType,
+        costPrice:
+          editingPart.costPrice === null || editingPart.costPrice === undefined
+            ? ""
+            : String(editingPart.costPrice),
         defaultPrice: String(editingPart.defaultPrice),
         supplier: editingPart.supplier ?? "",
         supplierId: editingPart.supplierId ?? "",
@@ -122,10 +166,11 @@ export default function AddPartModal({
     return { ...INITIAL_FORM };
   });
   const [errors, setErrors] = useState<
-    Partial<Record<"name" | "category" | "defaultPrice", string>>
+    Partial<Record<"name" | "category" | "costPrice" | "defaultPrice", string>>
   >({});
   const [showConfirmClose, setShowConfirmClose] = useState(false);
   const [supplierOptions, setSupplierOptions] = useState<SupplierOption[]>([]);
+  const canViewCost = useCan({ parts: ["viewCost"] });
 
   // Active suppliers for the link select — failure is non-fatal, the
   // free-text supplier field still works.
@@ -145,11 +190,7 @@ export default function AddPartModal({
       if (key === "category" && value) {
         setErrors((prev) => ({ ...prev, category: undefined }));
       }
-      if (
-        key === "defaultPrice" &&
-        value &&
-        Number.parseFloat(String(value)) > 0
-      ) {
+      if (key === "defaultPrice" && value && parseAmount(String(value)) > 0) {
         setErrors((prev) => ({ ...prev, defaultPrice: undefined }));
       }
     },
@@ -170,7 +211,7 @@ export default function AddPartModal({
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     const newErrors: Partial<
-      Record<"name" | "category" | "defaultPrice", string>
+      Record<"name" | "category" | "costPrice" | "defaultPrice", string>
     > = {};
     if (!form.name.trim()) {
       newErrors.name = t("add_part_modal.error_name_required");
@@ -178,16 +219,23 @@ export default function AddPartModal({
     if (!form.category) {
       newErrors.category = t("add_part_modal.error_category_required");
     }
-    const priceVal = Number.parseFloat(form.defaultPrice);
+    const priceVal = parseAmount(form.defaultPrice);
     if (!form.defaultPrice || Number.isNaN(priceVal) || priceVal <= 0) {
       newErrors.defaultPrice = t("add_part_modal.error_price_invalid");
+    }
+    const rawCost = form.costPrice.trim();
+    if (rawCost !== "" && Number.isNaN(parseAmount(rawCost))) {
+      newErrors.costPrice = t("add_part_modal.error_price_invalid");
     }
     if (Object.keys(newErrors).length > 0) {
       setErrors(newErrors);
       return;
     }
+    const costPrice = changedCostPrice(isEditing, form.costPrice, editingPart);
     onSubmit({
+      costPrice,
       name: form.name,
+      code: form.code.trim() || undefined,
       category: form.category as PartCategoryType,
       defaultPrice: priceVal,
       supplier: form.supplier,
@@ -275,6 +323,22 @@ export default function AddPartModal({
             </div>
 
             <div>
+              <Label className="mb-2 block" htmlFor="part-code">
+                {t("article_code")}
+              </Label>
+              <Input
+                autoComplete="off"
+                id="part-code"
+                onChange={(e) => update("code", e.target.value)}
+                placeholder="P-000001"
+                value={form.code}
+              />
+              <p className="mt-1 text-on-surface-variant text-xs">
+                {t("article_code_hint")}
+              </p>
+            </div>
+
+            <div>
               <Label className="mb-2 block" htmlFor="part-category">
                 {t("add_part_modal.category")}
               </Label>
@@ -321,7 +385,7 @@ export default function AddPartModal({
               </Label>
               <div className="relative">
                 <span className="absolute start-4 top-1/2 -translate-y-1/2 font-mono text-on-surface-variant text-sm">
-                  {t("currency_eur")}
+                  {currencyLabel}
                 </span>
                 <Input
                   aria-describedby={
@@ -331,7 +395,7 @@ export default function AddPartModal({
                   autoComplete="off"
                   className="ps-10 font-mono"
                   id="part-price"
-                  min="0"
+                  inputMode="decimal"
                   onChange={(e) => {
                     const val = e.target.value;
                     if (val === "" || PRICE_REGEX.test(val)) {
@@ -340,8 +404,6 @@ export default function AddPartModal({
                   }}
                   placeholder="0"
                   required
-                  step="0.01"
-                  type="number"
                   value={form.defaultPrice}
                 />
                 {errors.defaultPrice && (
@@ -355,6 +417,46 @@ export default function AddPartModal({
                 )}
               </div>
             </div>
+
+            {isEditing && canViewCost && (
+              <div>
+                <Label className="mb-2 block" htmlFor="part-cost-price">
+                  {t("part_cost_price")}
+                </Label>
+                <div className="relative">
+                  <span className="absolute start-4 top-1/2 -translate-y-1/2 font-mono text-on-surface-variant text-sm">
+                    {currencyLabel}
+                  </span>
+                  <Input
+                    aria-describedby={
+                      errors.costPrice ? "error-part-cost-price" : undefined
+                    }
+                    aria-invalid={!!errors.costPrice || undefined}
+                    autoComplete="off"
+                    className="ps-10 font-mono"
+                    id="part-cost-price"
+                    inputMode="decimal"
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      if (val === "" || PRICE_REGEX.test(val)) {
+                        update("costPrice", val);
+                      }
+                    }}
+                    placeholder="—"
+                    value={form.costPrice}
+                  />
+                </div>
+                {errors.costPrice && (
+                  <p
+                    className="mt-1.5 rounded-lg bg-error-container px-3 py-1.5 font-bold text-on-error-container text-xs"
+                    id="error-part-cost-price"
+                    role="alert"
+                  >
+                    {errors.costPrice}
+                  </p>
+                )}
+              </div>
+            )}
 
             <div>
               <Label className="mb-2 block" htmlFor="part-supplier">

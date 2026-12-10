@@ -4,6 +4,7 @@ import { opaqueIdSchema } from "./id.schema";
 export const passwordPolicy = z
   .string()
   .min(8, { error: "validations.password_min" })
+  .max(128)
   .regex(/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)/, {
     error: "validations.password_complexity",
   });
@@ -12,6 +13,38 @@ export const signInSchema = z.object({
   username: z.string().min(1, { error: "validations.required" }),
   password: z.string().min(1, { error: "validations.required" }),
 });
+
+// Campos do livro de ponto (Pro "ponto") — inertes sem o módulo; a UI
+// esconde-os. phoneE164 é a identidade das mensagens; os horários são
+// "HH:MM" civis da loja (atrasos/saída cedo no painel de horas).
+const pontoScheduleField = z
+  .union([
+    z.literal(""),
+    z.null(),
+    z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
+  ])
+  .optional();
+
+const pontoUserFields = {
+  laborCostPerHour: z.number().min(0).max(99_999.99).nullable().optional(),
+  phoneE164: z
+    .union([
+      z.literal(""),
+      z.null(),
+      z
+        .string()
+        .trim()
+        .regex(/^\+?[1-9]\d{7,14}$/),
+    ])
+    .optional(),
+  pontoEnabled: z.boolean().optional(),
+  externalWork: z.boolean().optional(),
+  pontoSmsAllowed: z.boolean().optional(),
+  pontoScheduleExempt: z.boolean().optional(),
+  pontoTeleworkDays: z.array(z.number().int().min(1).max(7)).max(7).optional(),
+  pontoScheduleStart: pontoScheduleField,
+  pontoScheduleEnd: pontoScheduleField,
+};
 
 export const createUserSchema = z.object({
   username: z
@@ -22,6 +55,7 @@ export const createUserSchema = z.object({
   email: z.string().email({ error: "validations.email" }),
   password: passwordPolicy,
   role: z.enum(["OWNER", "TECHNICIAN", "FRONT_DESK"]),
+  ...pontoUserFields,
 });
 
 export const changePasswordSchema = z.object({
@@ -48,6 +82,7 @@ export const updateProfileSchema = z.object({
     .max(50)
     .regex(/^[a-zA-Z0-9_]+$/, { error: "validations.username_pattern" })
     .optional(),
+  ...pontoUserFields,
 });
 
 export const resetPasswordSchema = z.object({
@@ -114,6 +149,9 @@ export const setupSchema = z
       ),
     password: passwordPolicy,
     confirmPassword: z.string().min(1, { error: "validations.required" }),
+    // Instalador: instâncias alojadas de ponto nascem já em modo só ponto.
+    // Omitido = repair_shop; clientes normais nem veem este campo na UI.
+    shopMode: z.enum(["repair_shop", "ponto_only"]).optional(),
     token: z.string().max(256).optional(),
   })
   .refine((v) => v.password === v.confirmPassword, {

@@ -2,12 +2,16 @@ import { canonicalize, type IntakeDocument } from "@shared/intake-document.js";
 import QRCode from "qrcode";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import SignLinkShare from "@/components/modules/jobs/sign-link-share";
 import { Dialog } from "@/components/ui/dialog";
 import { Icon } from "@/components/ui/icon";
-import api from "@/lib/api";
+import api, { type ApiError } from "@/lib/api";
 import { pickSignBaseUrl } from "./remote-signature-url";
 
-const POLL_MS = 2000;
+// ~3s while a session is pending — each poll also triggers the cloud reply
+// pull server-side, so a customer at the counter never waits for the ~2min
+// entitlements sync.
+const POLL_MS = 3000;
 
 interface RemoteSignatureDialogProps {
   /** Frozen ficha + terms the customer signs — edits invalidate the link. */
@@ -18,6 +22,7 @@ interface RemoteSignatureDialogProps {
 }
 
 interface AccessInfo {
+  needsAppUrl?: boolean;
   urls: string[];
 }
 
@@ -46,9 +51,19 @@ export default function RemoteSignatureDialog({
 }: RemoteSignatureDialogProps) {
   const { t } = useTranslation();
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
+  const [sendState, setSendState] = useState<
+    "idle" | "sending" | "sent" | "error"
+  >("idle");
+  const [sendErrorCode, setSendErrorCode] = useState<string | null>(null);
   const [expired, setExpired] = useState(false);
   const [loadError, setLoadError] = useState(false);
+  const [needsAppUrl, setNeedsAppUrl] = useState(false);
   const sessionRef = useRef<string | null>(null);
+  // The token whose signature already landed — its row must survive until
+  // consumeSignatureSession moves it onto the job, so close/retry never
+  // invalidates it.
+  const signedTokenRef = useRef<string | null>(null);
   // The document the live session was created over — any drift invalidates.
   // Kept in a ref so form edits don't restart the session — they kill it.
   const frozenDocRef = useRef<string | null>(null);
@@ -57,47 +72,97 @@ export default function RemoteSignatureDialog({
   const onSignatureRef = useRef(onSignature);
   onSignatureRef.current = onSignature;
 
+  // The remote link is only meant to live while this dialog is open: on
+  // close (or when a fresh QR supersedes it) a pending session is
+  // invalidated — locally and its cloud copy — so a link sent and forgotten
+  // can't be signed into nothing.
+  const invalidatePending = useCallback(() => {
+    const token = sessionRef.current;
+    sessionRef.current = null;
+    frozenDocRef.current = null;
+    if (token && token !== signedTokenRef.current) {
+      api.post(`/sign-sessions/${token}/invalidate`).catch(() => undefined);
+    }
+  }, []);
+
   const startSession = useCallback(async () => {
+    invalidatePending();
     setQrDataUrl(null);
+    setRemoteUrl(null);
+    setSendState("idle");
+    setSendErrorCode(null);
     setExpired(false);
     setLoadError(false);
+    setNeedsAppUrl(false);
     const doc = documentRef.current;
     try {
       const [sessionRes, infoRes] = await Promise.all([
         api.post("/sign-sessions", { document: doc }),
         api.get("/public/access-info"),
       ]);
-      const { token } = sessionRes.data as { token: string };
+      const { token, cloudSignUrl, remoteSignUrl } = sessionRes.data as {
+        cloudSignUrl?: string | null;
+        remoteSignUrl?: string | null;
+        token: string;
+      };
       sessionRef.current = token;
       frozenDocRef.current = canonicalize(doc);
 
-      const urls = (infoRes.data as AccessInfo).urls ?? [];
-      const base = pickSignBaseUrl(urls);
-      if (!base) {
+      // Pro signature-remote gives a public cloud link that works anywhere;
+      // without it the QR needs a LAN-reachable base for the phone.
+      const info = infoRes.data as AccessInfo;
+      const base = pickSignBaseUrl(info.urls ?? []);
+      const signUrl = cloudSignUrl ?? (base ? `${base}/sign/${token}` : null);
+      if (!signUrl) {
+        setNeedsAppUrl(Boolean(info.needsAppUrl));
         setLoadError(true);
         return;
       }
-      const signUrl = `${base}/sign/${token}`;
+      // The server resolved the shareable address with the same rules the
+      // send endpoint uses (trackingBaseUrl, then public bases) — non-null
+      // means a phone can open it from outside the shop. The cloud URL is
+      // remote by definition, so it doubles as the fallback.
+      setRemoteUrl(remoteSignUrl ?? cloudSignUrl ?? null);
       const qr = await QRCode.toDataURL(signUrl, { margin: 1, width: 192 });
       setQrDataUrl(qr);
     } catch {
       setLoadError(true);
     }
+  }, [invalidatePending]);
+
+  // Staff-initiated send: the server pushes the live link through the
+  // shop's messaging channels (WhatsApp/SMS). Only offered when the link
+  // is reachable off-LAN — a LAN IP would dead-end on the customer's phone.
+  const sendLink = useCallback(async () => {
+    const token = sessionRef.current;
+    if (!token) {
+      return;
+    }
+    setSendState("sending");
+    try {
+      await api.post(`/sign-sessions/${token}/send`);
+      setSendState("sent");
+    } catch (err) {
+      setSendState("error");
+      const code = (err as ApiError).code;
+      setSendErrorCode(
+        code === "SIGNATURE_LINK_NO_REMOTE" ||
+          code === "SIGNATURE_LINK_NO_CHANNEL"
+          ? code
+          : null
+      );
+    }
   }, []);
 
-  // (Re)create a session whenever the dialog opens; drop the token on close.
+  // (Re)create a session whenever the dialog opens; closing it kills any
+  // pending link (locally and its cloud copy).
   useEffect(() => {
     if (!open) {
-      sessionRef.current = null;
-      frozenDocRef.current = null;
       return;
     }
     startSession();
-    return () => {
-      sessionRef.current = null;
-      frozenDocRef.current = null;
-    };
-  }, [open, startSession]);
+    return invalidatePending;
+  }, [open, startSession, invalidatePending]);
 
   // A ficha edit while the link is live invalidates it — the customer would
   // otherwise sign a document that no longer matches the submitted job.
@@ -111,6 +176,7 @@ export default function RemoteSignatureDialog({
     const token = sessionRef.current;
     sessionRef.current = null;
     frozenDocRef.current = null;
+    // Even a delivered signature dies here — it signed the OLD document.
     api.post(`/sign-sessions/${token}/invalidate`).catch(() => undefined);
     setQrDataUrl(null);
     setExpired(true);
@@ -130,6 +196,7 @@ export default function RemoteSignatureDialog({
         const data = res.data as SessionStatus;
         if (data.signed && data.signatureDataUrl) {
           clearInterval(poll);
+          signedTokenRef.current = token;
           onSignatureRef.current(data.signatureDataUrl, token);
           return;
         }
@@ -148,10 +215,27 @@ export default function RemoteSignatureDialog({
 
   let content: React.ReactNode;
   if (loadError) {
+    // needsAppUrl: container install without APP_URL — the fix is config,
+    // not a retry, so it gets its own message and no retry button.
     content = (
-      <p className="py-8 text-center text-error text-sm" role="alert">
-        {t("intake.sign_remote_error")}
-      </p>
+      <div className="mt-4 flex flex-col items-center gap-2">
+        <p className="text-center text-error text-sm" role="alert">
+          {t(
+            needsAppUrl
+              ? "intake.sign_remote_needs_app_url"
+              : "intake.sign_remote_error"
+          )}
+        </p>
+        {!needsAppUrl && (
+          <button
+            className="font-label text-primary text-sm underline"
+            onClick={startSession}
+            type="button"
+          >
+            {t("intake.sign_remote_retry")}
+          </button>
+        )}
+      </div>
     );
   } else if (qrDataUrl) {
     content = (
@@ -177,13 +261,23 @@ export default function RemoteSignatureDialog({
             </button>
           </div>
         ) : (
-          <p className="mt-4 flex items-center gap-2 text-on-surface-variant text-sm">
-            <Icon
-              className="animate-pulse text-base"
-              name="progress_activity"
-            />
-            {t("intake.sign_remote_waiting")}
-          </p>
+          <>
+            <p className="mt-4 flex items-center gap-2 text-on-surface-variant text-sm">
+              <Icon
+                className="animate-pulse text-base"
+                name="progress_activity"
+              />
+              {t("intake.sign_remote_waiting")}
+            </p>
+            {remoteUrl && (
+              <SignLinkShare
+                onSend={sendLink}
+                sendErrorCode={sendErrorCode}
+                sendState={sendState}
+                url={remoteUrl}
+              />
+            )}
+          </>
         )}
       </>
     );

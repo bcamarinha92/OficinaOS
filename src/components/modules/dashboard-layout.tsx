@@ -8,13 +8,19 @@ import type { IntakeFormData } from "@/components/modules/jobs/intake-modal";
 import IntakeModal from "@/components/modules/jobs/intake-modal";
 import { mapServerFieldErrors } from "@/components/modules/jobs/intake-modal/types";
 import PrintPreviewDialog from "@/components/modules/jobs/print-preview-dialog";
+import NotFoundContent from "@/components/modules/not-found-content";
+import WhatsAppCloudMigrationNotice from "@/components/modules/notifications/whatsapp-cloud-migration-notice";
 import Sidebar from "@/components/modules/sidebar";
 import TopBar from "@/components/modules/top-bar";
 import UpdateBanner from "@/components/modules/update-banner";
 import { ShopSettingsProvider } from "@/components/providers/shop-settings-provider";
 import { ChunkErrorBoundary } from "@/components/ui/chunk-error-boundary";
+import { useIntakeTermsSession } from "@/hooks/use-intake-terms";
+import { useShopMode } from "@/hooks/use-shop-mode";
 import api, { getErrorMessage } from "@/lib/api";
 import { buildJobPayload } from "@/lib/build-job-payload";
+import { isInsecureLanHttp } from "@/lib/is-insecure-lan";
+import { isPontoOnlyAllowedPath } from "@/lib/ponto-only";
 import { useJobsStore } from "@/stores/jobs";
 import { useUiStore } from "@/stores/ui";
 
@@ -31,8 +37,18 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const createJob = useJobsStore((s) => s.createJob);
   const fetchJobs = useJobsStore((s) => s.fetchJobs);
   const fetchMetrics = useJobsStore((s) => s.fetchMetrics);
+  // Resolved once per intake open — the same value feeds the displayed
+  // clauses, the remote-sign document and this submit, so the customer can
+  // never sign text different from what was shown.
+  const {
+    failed: intakeTermsFailed,
+    retry: retryIntakeTerms,
+    terms: intakeTerms,
+    version: intakeTermsVersion,
+  } = useIntakeTermsSession(intakeModalOpen);
   const { pathname } = useLocation();
   const { t, i18n } = useTranslation();
+  const { isLoading: shopModeLoading, isPontoOnly } = useShopMode();
 
   // The job was already created — a failed convert link shouldn't block the
   // intake flow, so this reports but never throws.
@@ -55,12 +71,12 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
   const handleIntakeSubmit = useCallback(
     async (data: IntakeFormData) => {
       try {
-        // The terms text is frozen into the signed document — send exactly
-        // what the signature pad showed, in the UI language the customer saw.
+        // O servidor resolve e congela os termos legais; o cliente envia
+        // apenas a língua em que a ficha foi apresentada.
         const job = await createJob({
           ...buildJobPayload(data),
-          intakeTermsText: t("intake.terms_text"),
           intakeLocale: i18n.language,
+          intakeTermsVersion,
         });
         toast.success(t("jobs_created_success", { id: job.jobCode || job.id }));
         await markRequestConverted(job.id);
@@ -96,16 +112,23 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
       fetchMetrics,
       showPrintPreview,
       markRequestConverted,
+      intakeTermsVersion,
       t,
       i18n.language,
     ]
   );
 
-  const isInsecureLan =
-    typeof window !== "undefined" &&
-    window.location.protocol === "http:" &&
-    window.location.hostname !== "localhost" &&
-    window.location.hostname !== "127.0.0.1";
+  const isInsecureLan = isInsecureLanHttp();
+
+  if (shopModeLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-background">
+        <div className="h-16 w-16 animate-pulse rounded-2xl bg-surface-container" />
+      </div>
+    );
+  }
+
+  const blockedInPontoOnly = isPontoOnly && !isPontoOnlyAllowedPath(pathname);
 
   return (
     <ShopSettingsProvider>
@@ -122,20 +145,30 @@ export default function DashboardLayout({ children }: DashboardLayoutProps) {
         <TopBar />
         <main className="min-h-screen p-4 pt-20 pb-24 md:p-8 md:pt-24 md:pb-24 lg:ms-64 lg:pb-8">
           <UpdateBanner />
+          <WhatsAppCloudMigrationNotice />
           {/* Page crashes stay inside <main> — keying by pathname also
               auto-recovers the boundary on navigation. */}
           <ChunkErrorBoundary key={pathname}>
-            <div className="animate-fade-slide-up">{children}</div>
+            <div className="animate-fade-slide-up">
+              {blockedInPontoOnly ? <NotFoundContent /> : children}
+            </div>
           </ChunkErrorBoundary>
         </main>
         <BottomNav />
-        <IntakeModal
-          onClose={closeIntakeModal}
-          onSubmit={handleIntakeSubmit}
-          open={intakeModalOpen}
-          prefill={intakeModalPrefill ?? undefined}
-        />
-        <PrintPreviewDialog />
+        {!isPontoOnly && (
+          <>
+            <IntakeModal
+              intakeTerms={intakeTerms}
+              intakeTermsFailed={intakeTermsFailed}
+              onClose={closeIntakeModal}
+              onRetryIntakeTerms={retryIntakeTerms}
+              onSubmit={handleIntakeSubmit}
+              open={intakeModalOpen}
+              prefill={intakeModalPrefill ?? undefined}
+            />
+            <PrintPreviewDialog />
+          </>
+        )}
       </div>
     </ShopSettingsProvider>
   );

@@ -16,6 +16,13 @@ import {
   update as updateRepair,
 } from "../repositories/repair.repository.js";
 import {
+  assertServiceCodeAvailable,
+  assertServiceCodeEditable,
+  generateUniqueServiceCode,
+  normalizeItemCode,
+  retryGeneratedCodeCollision,
+} from "../utils/item-code.js";
+import {
   keysetOrderBy,
   requireKeysetCursor,
   withKeyset,
@@ -69,11 +76,23 @@ export async function getById(prisma: PrismaClient, id: string) {
 }
 
 export async function create(prisma: PrismaClient, input: CreateRepairInput) {
-  const repair = await createRepair(prisma, {
-    category: input.category,
-    defaultPrice: input.defaultPrice,
-    name: input.name,
-  });
+  const createWithCode = async (code: string) =>
+    await createRepair(prisma, {
+      code,
+      category: input.category,
+      defaultPrice: input.defaultPrice,
+      name: input.name,
+    });
+  let repair: Awaited<ReturnType<typeof createWithCode>>;
+  if (input.code) {
+    const code = normalizeItemCode(input.code);
+    await assertServiceCodeAvailable(prisma, code);
+    repair = await createWithCode(code);
+  } else {
+    repair = await retryGeneratedCodeCollision(async () =>
+      createWithCode(await generateUniqueServiceCode(prisma))
+    );
+  }
   await markPricesDirty(prisma).catch(() => null);
   return repair;
 }
@@ -88,7 +107,16 @@ export async function update(
     return null;
   }
 
-  const updated = await updateRepair(prisma, id, input);
+  const normalizedInput =
+    input.code === undefined
+      ? input
+      : { ...input, code: normalizeItemCode(input.code) };
+  if (normalizedInput.code && normalizedInput.code !== existing.code) {
+    await assertServiceCodeEditable(prisma, id);
+    await assertServiceCodeAvailable(prisma, normalizedInput.code, id);
+  }
+
+  const updated = await updateRepair(prisma, id, normalizedInput);
   await markPricesDirty(prisma).catch(() => null);
   return updated;
 }

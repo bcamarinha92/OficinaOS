@@ -1,3 +1,8 @@
+import {
+  CUSTOMER_ADDRESS_MAX,
+  CUSTOMER_CITY_MAX,
+  CUSTOMER_NOTES_MAX,
+} from "@shared/schemas/customer.schema";
 import { isValidPhone } from "@shared/utils/phone";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -5,6 +10,8 @@ import { Button } from "@/components/ui/button";
 import ConfirmDiscardDialog from "@/components/ui/confirm-discard-dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { useCan } from "@/hooks/use-can";
 import { useCreateCustomer } from "@/hooks/use-create-customer";
 import { useModalEffects } from "@/hooks/use-modal-effects";
 
@@ -19,6 +26,9 @@ const INITIAL_FORM = {
   name: "",
   phone: "",
   taxId: "",
+  address: "",
+  city: "",
+  notes: "",
   whatsappConsent: false,
 };
 
@@ -30,6 +40,9 @@ function isDirty(form: typeof INITIAL_FORM): boolean {
     form.phone !== INITIAL_FORM.phone ||
     form.email !== INITIAL_FORM.email ||
     form.taxId !== INITIAL_FORM.taxId ||
+    form.address !== INITIAL_FORM.address ||
+    form.city !== INITIAL_FORM.city ||
+    form.notes !== INITIAL_FORM.notes ||
     form.whatsappConsent !== INITIAL_FORM.whatsappConsent
   );
 }
@@ -40,6 +53,7 @@ export default function AddCustomerModal({
   open,
 }: AddCustomerModalProps) {
   const { t } = useTranslation();
+  const canWritePersonalData = useCan({ tradeins: ["viewPersonal"] });
   const dialogRef = useRef<HTMLDivElement>(null);
   const {
     clearError,
@@ -113,6 +127,9 @@ export default function AddCustomerModal({
         phone: form.phone.trim(),
         email: form.email.trim() || undefined,
         taxId: form.taxId.trim() || undefined,
+        address: form.address.trim() || undefined,
+        city: form.city.trim() || undefined,
+        notes: form.notes.trim() || undefined,
         whatsappConsent: form.whatsappConsent || undefined,
       });
       setForm(INITIAL_FORM);
@@ -239,6 +256,49 @@ export default function AddCustomerModal({
                 value={form.taxId}
               />
             </div>
+
+            {canWritePersonalData && (
+              <>
+                <div>
+                  <Label htmlFor="add-customer-address">
+                    {t("add_customer_modal.address")}
+                  </Label>
+                  <Textarea
+                    id="add-customer-address"
+                    maxLength={CUSTOMER_ADDRESS_MAX}
+                    onChange={(e) => updateForm("address", e.target.value)}
+                    rows={2}
+                    value={form.address}
+                  />
+                </div>
+
+                <div>
+                  <Label htmlFor="add-customer-city">
+                    {t("add_customer_modal.city")}
+                  </Label>
+                  <Input
+                    autoComplete="address-level2"
+                    id="add-customer-city"
+                    maxLength={CUSTOMER_CITY_MAX}
+                    onChange={(e) => updateForm("city", e.target.value)}
+                    value={form.city}
+                  />
+                </div>
+
+                <div>
+                  <Label htmlFor="add-customer-notes">
+                    {t("add_customer_modal.notes")}
+                  </Label>
+                  <Textarea
+                    id="add-customer-notes"
+                    maxLength={CUSTOMER_NOTES_MAX}
+                    onChange={(e) => updateForm("notes", e.target.value)}
+                    rows={3}
+                    value={form.notes}
+                  />
+                </div>
+              </>
+            )}
           </div>
 
           <label

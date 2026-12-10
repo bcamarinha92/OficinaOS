@@ -29,7 +29,16 @@ export function findRepairWithJob(
 ) {
   return prisma.jobRepair.findFirst({
     where: { id: repairId, jobId },
-    include: { job: { select: { status: true } } },
+    include: {
+      job: {
+        select: {
+          id: true,
+          invoiceDocId: true,
+          invoiceIssuingAt: true,
+          status: true,
+        },
+      },
+    },
   });
 }
 

@@ -4,7 +4,13 @@ $ErrorActionPreference = "Stop"
 
 function New-Secret([int]$len = 48) {
     $chars = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_'
-    -join (1..$len | ForEach-Object { $chars[(Get-Random -Max $chars.Length)] })
+    # CSPRNG compatível com PowerShell 5.1 e 7+ (GetInt32 só existe no .NET Core)
+    $rng = [System.Security.Cryptography.RNGCryptoServiceProvider]::new()
+    $bytes = [byte[]]::new($len)
+    $rng.GetBytes($bytes)
+    $rng.Dispose()
+    # $chars tem 64 símbolos — 256 % 64 = 0, módulo sem viés
+    -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
 }
 
 # IP local da rede (ignora adaptadores virtuais Docker/WSL/Hyper-V)
@@ -39,7 +45,8 @@ COOKIE_SECRET=$(New-Secret)
 SETUP_TOKEN=$setupToken
 
 UPLOAD_DIR=./uploads
-TZ=Europe/Lisbon
+# Sem TZ fixo: o fuso efetivo vem das definições da loja (ou deriva do país);
+# o TZ do processo é apenas o último recurso antes de UTC.
 "@
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)

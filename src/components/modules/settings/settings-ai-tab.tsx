@@ -10,6 +10,8 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
+import SettingsAiInboxSection from "@/components/modules/settings/settings-ai-inbox-section";
+import SettingsMcpAdminSection from "@/components/modules/settings/settings-mcp-local-section";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Field } from "@/components/ui/field";
 import { Input } from "@/components/ui/input";
@@ -490,6 +492,7 @@ export default function SettingsAiTab({
   const [deleteTarget, setDeleteTarget] = useState<AgentDefinition | null>(
     null
   );
+  const [deleting, setDeleting] = useState(false);
 
   const deleteDialogRef = useRef<HTMLDivElement>(null);
 
@@ -597,9 +600,10 @@ export default function SettingsAiTab({
   }
 
   async function handleDeleteAgent() {
-    if (!deleteTarget) {
+    if (!deleteTarget || deleting) {
       return;
     }
+    setDeleting(true);
     try {
       await api.delete(`/ai/definitions/${deleteTarget.id}`);
       toast.success(t("ai_defs_deleted"));
@@ -607,6 +611,8 @@ export default function SettingsAiTab({
       await fetchAgents();
     } catch {
       toast.error(t("settings_save_error"));
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -911,6 +917,14 @@ export default function SettingsAiTab({
         </div>
       )}
 
+      {/* «Ligar a outra IA» — módulo Pro ai-inbox (§G.9): escondido sem
+          entitlement; tokens MCP e preferências vivem na Cloud/app. */}
+      <SettingsAiInboxSection />
+
+      {/* «Ligar o seu LLM» — MCP grátis SÓ DE LEITURA, local (#74):
+          sempre visível, sem depender da Cloud. */}
+      <SettingsMcpAdminSection />
+
       {deleteTarget && (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-overlay">
           <div
@@ -934,10 +948,16 @@ export default function SettingsAiTab({
                 {t("cancel")}
               </button>
               <button
-                className="flex min-h-11 items-center gap-2 rounded-xl bg-error px-5 py-2.5 font-bold text-on-error text-sm transition-all active:opacity-80"
+                className="flex min-h-11 items-center gap-2 rounded-xl bg-error px-5 py-2.5 font-bold text-on-error text-sm transition-all active:opacity-80 disabled:opacity-60"
+                disabled={deleting}
                 onClick={handleDeleteAgent}
                 type="button"
               >
+                {deleting && (
+                  <span className="material-symbols-outlined animate-spin text-[18px]">
+                    progress_activity
+                  </span>
+                )}
                 {t("delete")}
               </button>
             </div>

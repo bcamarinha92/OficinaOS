@@ -6,6 +6,80 @@ import { partsRoutes } from "../routes/parts.js";
 import { referralsRoutes } from "../routes/referrals.js";
 import { supplierRmasRoutes, suppliersRoutes } from "../routes/suppliers.js";
 
+function addImportBatchMocks(target: unknown): void {
+  const db = target as Record<string, unknown>;
+  db.importBatch ??= {
+    create: vi.fn(async () => ({ id: "batch-test" })),
+    update: vi.fn(async () => ({})),
+    updateMany: vi.fn(async () => ({ count: 1 })),
+  };
+  db.importBatchRecord ??= {
+    createMany: vi.fn(async () => ({ count: 0 })),
+  };
+  const parts = (db.partsCatalog ?? {}) as Record<string, unknown>;
+  parts.aggregate ??= vi.fn(async () => ({ _sum: { stockQuantity: 0 } }));
+  db.partsCatalog = parts;
+  db.$executeRawUnsafe ??= vi.fn(async () => 1);
+  db.$transaction ??= vi.fn(async (fn: (tx: unknown) => unknown) => fn(db));
+}
+
+function mergeTransactionClient(tx: unknown, outer: unknown): unknown {
+  if (!tx || tx === outer || typeof tx !== "object") {
+    return tx;
+  }
+  const outerDb = outer as Record<string, unknown>;
+  return new Proxy(tx as Record<string, unknown>, {
+    get(target, property, receiver) {
+      const own = Reflect.get(target, property, receiver) as unknown;
+      const fallback = outerDb[property as keyof typeof outerDb] as unknown;
+      if (
+        own &&
+        fallback &&
+        typeof own === "object" &&
+        typeof fallback === "object"
+      ) {
+        return new Proxy(own as Record<string, unknown>, {
+          get(modelTarget, modelProperty, modelReceiver) {
+            const modelOwn = Reflect.get(
+              modelTarget,
+              modelProperty,
+              modelReceiver
+            ) as unknown;
+            return modelOwn === undefined
+              ? (fallback as Record<string, unknown>)[
+                  modelProperty as keyof typeof fallback
+                ]
+              : modelOwn;
+          },
+        });
+      }
+      return own === undefined ? fallback : own;
+    },
+  });
+}
+
+function addTransactionClientFallback(prisma: unknown): void {
+  const db = prisma as Record<string, unknown>;
+  const transaction = db.$transaction as
+    | {
+        getMockImplementation?: () => unknown;
+        mockImplementation?: (
+          fn: (fn: (tx: unknown) => unknown, options?: unknown) => unknown
+        ) => void;
+      }
+    | undefined;
+  const implementation = transaction?.getMockImplementation?.() as
+    | ((fn: (tx: unknown) => unknown, options?: unknown) => unknown)
+    | undefined;
+  if (!(implementation && transaction?.mockImplementation)) {
+    return;
+  }
+  transaction.mockImplementation(
+    (fn: (tx: unknown) => unknown, options?: unknown) =>
+      implementation((tx) => fn(mergeTransactionClient(tx, prisma)), options)
+  );
+}
+
 function buildApp(
   prisma: unknown,
   plugins: { plugin: unknown; prefix?: string }[],
@@ -31,6 +105,8 @@ function buildApp(
       userHasPermission: () => Promise.resolve({ error: null, success: true }),
     },
   } as never);
+  addImportBatchMocks(prisma);
+  addTransactionClientFallback(prisma);
   app.decorate("prisma", prisma as never);
   app.addHook("onRequest", (req, _r, done) => {
     (req as { user: unknown }).user = user;
@@ -177,7 +253,7 @@ describe("parts ↔ supplier link", () => {
     );
     const prisma = {
       supplier: { findUnique: supplierFindUnique },
-      partsCatalog: { create },
+      partsCatalog: { create, findUnique: vi.fn(async () => null) },
       stockMovement: { create: vi.fn(async () => ({})) },
     };
     const app = buildApp(prisma, [
@@ -677,8 +753,13 @@ describe("data-io routes", () => {
     );
     const create = vi.fn(async (_args: { data: { category: string } }) => ({}));
     const tx = {
-      partsCatalog: { update, create },
+      partsCatalog: {
+        create,
+        findUnique: vi.fn(async () => null),
+        update,
+      },
       stockMovement: {
+        count: vi.fn(async () => 0),
         create: vi.fn(async (_a: { data: Record<string, unknown> }) => ({})),
       },
       // SELECT ... FOR UPDATE (locked balance 3) vs UPDATE ... RETURNING
@@ -687,16 +768,19 @@ describe("data-io routes", () => {
         const text = Array.isArray(query) ? query.join(" ") : String(query);
         return Promise.resolve(
           text.includes("FOR UPDATE")
-            ? [{ stockQuantity: 3 }]
+            ? [{ name: "Screen", stockQuantity: 3 }]
             : [{ stockQuantity: 5 }]
         );
       }),
     };
+    addImportBatchMocks(tx);
     const prisma = {
       partsCatalog: {
         findMany: vi
           .fn()
-          .mockResolvedValueOnce([{ id: "p1", stockQuantity: 3 }])
+          .mockResolvedValueOnce([
+            { id: "p1", name: "Screen", stockQuantity: 3 },
+          ])
           .mockResolvedValueOnce([]),
         update,
         create,

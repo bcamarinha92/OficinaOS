@@ -2,14 +2,19 @@ import { Socket } from "node:net";
 import type { ShopSettings } from "@generated/client";
 import { AppError } from "@shared/errors/app-error.js";
 import iconv from "iconv-lite";
+import { resolveShopTimezone } from "../../shared/timezones";
 import { assertNotDemoMode } from "../lib/demo.js";
+import { resolveDocumentLocale } from "../lib/document-locale.js";
+import { addCalendarDays } from "../utils/time-range.js";
 import {
   fmtMoneyPlain,
   phone4Of,
   type ReceiptStrings,
   receiptStrings,
+  receiptTermsText,
   type renderReceiptHtml,
   type renderSaleReceiptHtml,
+  termsProvenanceLine,
   toNum,
 } from "./receipt.service.js";
 
@@ -142,9 +147,8 @@ function warrantyLines(
     const days = r.repair?.warrantyDays ?? defaultDays;
     let line = `${r.repairName} — ${s.warrantyDays.replace("{days}", String(days))}`;
     if (deliveredAt) {
-      const expiry = new Date(deliveredAt);
-      expiry.setDate(expiry.getDate() + days);
-      line += ` ${s.warrantyUntil.replace("{date}", expiry.toLocaleDateString(s.dateLocale))}`;
+      const expiry = addCalendarDays(s.timeZone ?? "UTC", deliveredAt, days);
+      line += ` ${s.warrantyUntil.replace("{date}", expiry.toLocaleDateString(s.dateLocale, { timeZone: s.timeZone }))}`;
     }
     t.wrap(line);
   }
@@ -189,28 +193,51 @@ function jobCostsSection(
 
   t.sep();
   t.segments.push(BOLD_ON);
-  t.row(s.total, fmtMoneyPlain(displayCost, currency));
+  t.row(s.total, fmtMoneyPlain(displayCost, currency, s.dateLocale));
   t.segments.push(BOLD_OFF);
   if (deposit > 0) {
-    t.row(s.paidDeposit, fmtMoneyPlain(deposit, currency));
+    t.row(s.paidDeposit, fmtMoneyPlain(deposit, currency, s.dateLocale));
   }
   for (const p of payments) {
     const method = s.paymentMethods[p.method] ?? p.method;
-    t.row(`${s.paid} (${method})`, fmtMoneyPlain(p.amount, currency));
+    t.row(
+      `${s.paid} (${method})`,
+      fmtMoneyPlain(p.amount, currency, s.dateLocale)
+    );
   }
   if (paidTotal > 0) {
     t.segments.push(BOLD_ON);
     t.row(
       s.balanceDue,
-      fmtMoneyPlain(Math.max(0, displayCost - paidTotal), currency)
+      fmtMoneyPlain(
+        Math.max(0, displayCost - paidTotal),
+        currency,
+        s.dateLocale
+      )
     );
     t.segments.push(BOLD_OFF);
   }
 }
 
-function signatureSection(t: Ticket, job: JobReceiptData, s: ReceiptStrings) {
+function signatureSection(
+  t: Ticket,
+  job: JobReceiptData,
+  s: ReceiptStrings,
+  shopTerms: string | null | undefined,
+  termsProvenance = ""
+) {
   t.sep();
-  t.wrap(s.termsSigned);
+  const hasSignature = Boolean(
+    job.intakeSignatureDataUrl?.startsWith("data:image/")
+  );
+  t.wrap(
+    receiptTermsText(
+      job.intakeTermsSnapshot,
+      shopTerms,
+      s.termsSigned,
+      hasSignature
+    )
+  );
   t.text("\n");
   t.center(s.signatureLabel);
   t.text("______________________________\n");
@@ -219,19 +246,24 @@ function signatureSection(t: Ticket, job: JobReceiptData, s: ReceiptStrings) {
     return;
   }
   const when = job.signedAt
-    ? ` ${new Date(job.signedAt).toLocaleString(s.dateLocale)}`
+    ? ` ${new Date(job.signedAt).toLocaleString(s.dateLocale, { timeZone: s.timeZone })}`
     : "";
-  t.wrap(`${s.signedDoc} #${job.intakeDocumentHash.slice(0, 12)}${when}`);
+  t.wrap(
+    `${s.signedDoc} #${job.intakeDocumentHash.slice(0, 12)}${when}${termsProvenance}`
+  );
   t.text("\n");
 }
 
-export function buildJobReceiptEscPos(
+export async function buildJobReceiptEscPos(
   settings: ShopSettings | null,
   job: JobReceiptData,
   baseUrl: string,
   options?: { deliveredAt?: Date | null; hideCosts?: boolean; locale?: string }
-): Buffer {
-  const s = receiptStrings(options?.locale);
+): Promise<Buffer> {
+  const s = receiptStrings(
+    resolveDocumentLocale(options?.locale, settings?.countryCode),
+    resolveShopTimezone(settings)
+  );
   const currency = settings?.currency ?? "EUR";
   const prefs = {
     showImei: settings?.receiptShowImei ?? true,
@@ -248,7 +280,11 @@ export function buildJobReceiptEscPos(
 
   shopHeader(t, settings);
   t.sep();
-  t.center(new Date(job.createdAt).toLocaleDateString(s.dateLocale));
+  t.center(
+    new Date(job.createdAt).toLocaleDateString(s.dateLocale, {
+      timeZone: s.timeZone,
+    })
+  );
   t.sep();
   t.row(s.job, job.jobCode);
   t.row(s.customer, job.customer.name);
@@ -273,7 +309,13 @@ export function buildJobReceiptEscPos(
     );
   }
   if (prefs.showSignature) {
-    signatureSection(t, job, s);
+    signatureSection(
+      t,
+      job,
+      s,
+      settings?.intakeTerms,
+      await termsProvenanceLine(job, s)
+    );
   }
   const url = trackingUrl(
     job.jobCode,
@@ -290,6 +332,8 @@ export function buildJobReceiptEscPos(
     t.sep();
     t.wrap(settings.receiptFooter);
   }
+  // Fork hdt: fiscal invoices come from certified software, not from here.
+  t.wrap(s.notInvoice);
 
   t.segments.push(Buffer.from("\n\n", "ascii"), CUT);
   return Buffer.concat(t.segments);
@@ -300,7 +344,10 @@ export function buildSaleReceiptEscPos(
   sale: SaleReceiptData,
   options?: { locale?: string }
 ): Buffer {
-  const s = receiptStrings(options?.locale);
+  const s = receiptStrings(
+    resolveDocumentLocale(options?.locale, settings?.countryCode),
+    resolveShopTimezone(settings)
+  );
   const currency = settings?.currency ?? "EUR";
   const t = new Ticket(
     thermalWidth(settings?.receiptPaper),
@@ -310,7 +357,11 @@ export function buildSaleReceiptEscPos(
 
   shopHeader(t, settings);
   t.sep();
-  t.center(new Date(sale.createdAt).toLocaleString(s.dateLocale));
+  t.center(
+    new Date(sale.createdAt).toLocaleString(s.dateLocale, {
+      timeZone: s.timeZone,
+    })
+  );
   t.sep();
   t.row(s.sale, sale.saleCode);
   t.row(s.customer, sale.customer?.name ?? "—");
@@ -319,21 +370,26 @@ export function buildSaleReceiptEscPos(
   for (const item of sale.items) {
     const label =
       item.quantity > 1 ? `${item.name} x${item.quantity}` : item.name;
-    t.row(label, fmtMoneyPlain(item.lineTotal, currency));
+    t.row(label, fmtMoneyPlain(item.lineTotal, currency, s.dateLocale));
   }
   t.sep();
   t.segments.push(BOLD_ON);
-  t.row(s.total, fmtMoneyPlain(sale.total, currency));
+  t.row(s.total, fmtMoneyPlain(sale.total, currency, s.dateLocale));
   t.segments.push(BOLD_OFF);
   for (const p of sale.payments) {
     const method = s.paymentMethods[p.method] ?? p.method;
     const ref = p.reference ? ` · ${p.reference}` : "";
-    t.row(`${s.paid} (${method}${ref})`, fmtMoneyPlain(p.amount, currency));
+    t.row(
+      `${s.paid} (${method}${ref})`,
+      fmtMoneyPlain(p.amount, currency, s.dateLocale)
+    );
   }
   if (settings?.receiptFooter) {
     t.sep();
     t.wrap(settings.receiptFooter);
   }
+  // Fork hdt: fiscal invoices come from certified software, not from here.
+  t.wrap(s.notInvoice);
 
   t.segments.push(Buffer.from("\n\n", "ascii"), CUT);
   return Buffer.concat(t.segments);

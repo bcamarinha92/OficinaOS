@@ -1,4 +1,5 @@
 import { COUNTRIES, CURRENCIES } from "@shared/constants";
+import { TIMEZONE_OPTIONS } from "@shared/timezones";
 import type { ShopSettings } from "@shared/types";
 import type { FormEvent } from "react";
 import {
@@ -15,6 +16,7 @@ import { Select } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
 import api from "@/lib/api";
+import { useDemoMode } from "@/lib/demo";
 import { parseRevenueGoalInput } from "@/lib/parse-revenue-goal";
 import { getPhonePlaceholder } from "@/lib/phone-formats";
 import { useSettingsStore } from "@/stores/settings";
@@ -141,11 +143,16 @@ function RemoteBackupRows({ remote }: { remote: RemoteBackupStatus }) {
 
 const SHOP_FORM_DEFAULT = {
   shopName: "",
+  shopMode: "repair_shop" as "repair_shop" | "ponto_only",
   address: "",
+  shopTaxId: "",
+  shopLocality: "",
   phone: "",
   countryCode: "PT",
+  timezone: "",
   currency: "EUR",
   receiptFooter: "",
+  intakeTerms: "",
   receiptPaper: "80mm" as "58mm" | "80mm" | "a4",
   receiptShowImei: true,
   receiptShowProblem: true,
@@ -155,22 +162,35 @@ const SHOP_FORM_DEFAULT = {
   labelSize: "40x20" as "40x20" | "57x32" | "62x29",
   printerMode: "browser" as "browser" | "escpos",
   printerHost: "",
-  printerPort: 9100,
+  printerPort: "9100",
   printerHighContrast: false,
   monthlyRevenueGoal: "",
   reviewUrl: "",
 };
 
+function formsEqual(a: typeof SHOP_FORM_DEFAULT, b: typeof SHOP_FORM_DEFAULT) {
+  return (Object.keys(a) as (keyof typeof a)[]).every((k) => a[k] === b[k]);
+}
+
+function textOrEmpty(value: string | null | undefined): string {
+  return value ?? "";
+}
+
 function formFromSettings(shopSettings: ShopSettings) {
   const paper = shopSettings.receiptPaper as "58mm" | "80mm" | "a4" | null;
   const label = shopSettings.labelSize as "40x20" | "57x32" | "62x29" | null;
   return {
-    shopName: shopSettings.shopName ?? "",
-    address: shopSettings.address ?? "",
-    phone: shopSettings.phone ?? "",
+    shopName: textOrEmpty(shopSettings.shopName),
+    shopMode: shopSettings.shopMode as "repair_shop" | "ponto_only",
+    address: textOrEmpty(shopSettings.address),
+    shopTaxId: textOrEmpty(shopSettings.shopTaxId),
+    shopLocality: textOrEmpty(shopSettings.shopLocality),
+    phone: textOrEmpty(shopSettings.phone),
     countryCode: shopSettings.countryCode ?? "PT",
+    timezone: shopSettings.timezone ?? "",
     currency: shopSettings.currency ?? "EUR",
-    receiptFooter: shopSettings.receiptFooter ?? "",
+    receiptFooter: textOrEmpty(shopSettings.receiptFooter),
+    intakeTerms: textOrEmpty(shopSettings.intakeTerms),
     receiptPaper: paper ?? "80mm",
     receiptShowImei: shopSettings.receiptShowImei ?? true,
     receiptShowProblem: shopSettings.receiptShowProblem ?? true,
@@ -181,15 +201,13 @@ function formFromSettings(shopSettings: ShopSettings) {
     printerMode: (shopSettings.printerMode === "escpos"
       ? "escpos"
       : "browser") as "browser" | "escpos",
-    printerHost: shopSettings.printerHost ?? "",
-    printerPort: shopSettings.printerPort ?? 9100,
+    printerHost: textOrEmpty(shopSettings.printerHost),
+    // Kept as a string so clearing the field doesn't snap back to 9100 —
+    // coerced to a number only on save / printer test.
+    printerPort: String(shopSettings.printerPort ?? 9100),
     printerHighContrast: shopSettings.printerHighContrast ?? false,
-    monthlyRevenueGoal:
-      shopSettings.monthlyRevenueGoal === null ||
-      shopSettings.monthlyRevenueGoal === undefined
-        ? ""
-        : String(shopSettings.monthlyRevenueGoal),
-    reviewUrl: shopSettings.reviewUrl ?? "",
+    monthlyRevenueGoal: shopSettings.monthlyRevenueGoal?.toString() ?? "",
+    reviewUrl: textOrEmpty(shopSettings.reviewUrl),
   };
 }
 
@@ -205,6 +223,31 @@ interface SettingsShopTabProps {
   ref?: React.Ref<SettingsShopTabHandle>;
 }
 
+/** true quando já houve caixa hoje (sessão aberta ou fechada no dia
+ * operacional atual) — nesse caso o fuso não pode mudar (regra do
+ * servidor: 409 CASH_SESSION_TODAY) e o campo fica desativado com a
+ * explicação, em vez de falhar só ao gravar. */
+function useCashSessionToday(): boolean {
+  const [sessionToday, setSessionToday] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    api
+      .get("/reports/cash/today-status")
+      .then((res) => {
+        if (alive) {
+          setSessionToday(
+            (res.data as { sessionToday?: boolean })?.sessionToday === true
+          );
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+  return sessionToday;
+}
+
 export default function SettingsShopTab({
   ref,
   onDirtyChange,
@@ -216,6 +259,8 @@ export default function SettingsShopTab({
 
   const { shopSettings, fetchShopSettings, saveShopSettings } =
     useSettingsStore();
+  const isPontoOnly = shopSettings?.shopMode === "ponto_only";
+  const isDemo = useDemoMode();
 
   const [shopForm, setShopForm] = useState(SHOP_FORM_DEFAULT);
   const [shopFormInitial, setShopFormInitial] = useState(shopForm);
@@ -226,13 +271,32 @@ export default function SettingsShopTab({
     reset: () => setShopForm({ ...shopFormInitial }),
   }));
 
+  // Latest form/initial read through a ref — depending on the states
+  // themselves would re-fire this effect after every write (infinite loop).
+  const formStateRef = useRef({ form: shopForm, initial: shopFormInitial });
   useEffect(() => {
-    if (shopSettings) {
-      const form = formFromSettings(shopSettings);
-      setShopForm(form);
-      setShopFormInitial(form);
-      setGoalError(null);
+    formStateRef.current = { form: shopForm, initial: shopFormInitial };
+  });
+
+  useEffect(() => {
+    if (!shopSettings) {
+      return;
     }
+    // Reseeding on every store identity change would wipe in-progress edits
+    // (e.g. a background refetch or the post-save refresh). Only take fresh
+    // server data when the form is pristine.
+    const { form: current, initial } = formStateRef.current;
+    if (!formsEqual(current, initial)) {
+      return;
+    }
+    const form = formFromSettings(shopSettings);
+    // Identical normalized values → skip the writes (no new references).
+    if (formsEqual(current, form)) {
+      return;
+    }
+    setShopForm(form);
+    setShopFormInitial(form);
+    setGoalError(null);
   }, [shopSettings]);
 
   useEffect(() => {
@@ -258,11 +322,27 @@ export default function SettingsShopTab({
     setGoalError(null);
     onSavingChange(true);
     try {
-      await saveShopSettings({
+      const payload = {
         ...shopForm,
+        // "" no seletor = sem fuso explícito → null (deriva do país).
+        timezone: shopForm.timezone || null,
         monthlyRevenueGoal: parsedGoal,
         printerHost: shopForm.printerHost.trim() || null,
-      });
+        printerPort: Number(shopForm.printerPort) || 9100,
+      };
+      // intakeTerms/shopTaxId/shopLocality are omitted when untouched:
+      // another workstation may have saved newer values since this form
+      // loaded, and resending the stale copy would silently overwrite them.
+      // An intentional clear still sends "" — the server stores it as null.
+      const unchangedKeys = (
+        ["intakeTerms", "shopTaxId", "shopLocality"] as const
+      ).filter((key) => shopForm[key] === shopFormInitial[key]);
+      const finalPayload = Object.fromEntries(
+        Object.entries(payload).filter(
+          ([key]) => !(unchangedKeys as readonly string[]).includes(key)
+        )
+      ) as Partial<typeof payload>;
+      await saveShopSettings(finalPayload);
       setShopFormInitial({ ...shopForm });
       onDirtyChange(false);
       onToast(t("shop_config_saved"), "success");
@@ -277,12 +357,58 @@ export default function SettingsShopTab({
     try {
       await api.post("/settings/printer-test", {
         host: shopForm.printerHost.trim() || undefined,
-        port: shopForm.printerPort,
+        port: Number(shopForm.printerPort) || 9100,
       });
       onToast(t("print_test_success"), "success");
     } catch {
       onToast(t("print_test_failed"), "error");
     }
+  }
+
+  const cashToday = useCashSessionToday();
+
+  // O fuso decide o dia operacional do ponto — em modo ponto_only é a
+  // única definição regional que interessa, por isso renderiza-se fora do
+  // cartão regional (escondido nesse modo). Se o valor gravado não estiver
+  // na lista curada (ex.: gravado pela API), entra como opção extra para o
+  // seletor o conseguir mostrar.
+  const tzOptions =
+    shopForm.timezone &&
+    !TIMEZONE_OPTIONS.some((o) => o.value === shopForm.timezone)
+      ? [
+          ...TIMEZONE_OPTIONS,
+          { value: shopForm.timezone, label: shopForm.timezone },
+        ]
+      : TIMEZONE_OPTIONS;
+  let timezoneField = (
+    <Field label={t("timezone")}>
+      <Select
+        disabled={cashToday}
+        id="shop-timezone"
+        onChange={(e) => {
+          setShopForm((f) => ({ ...f, timezone: e.target.value }));
+          onDirtyChange(true);
+        }}
+        value={shopForm.timezone}
+      >
+        <option value="">{t("timezone_auto")}</option>
+        {tzOptions.map((tz) => (
+          <option key={tz.value} value={tz.value}>
+            {tz.label}
+          </option>
+        ))}
+      </Select>
+    </Field>
+  );
+  if (cashToday) {
+    timezoneField = (
+      <>
+        {timezoneField}
+        <p className="-mt-2 mb-4 text-on-surface-variant text-xs">
+          {t("timezone_cash_today")}
+        </p>
+      </>
+    );
   }
 
   return (
@@ -317,6 +443,48 @@ export default function SettingsShopTab({
               value={shopForm.phone}
             />
           </Field>
+          <Field label={t("shop_tax_id")}>
+            <Input
+              id="shop-tax-id"
+              onChange={(e) => {
+                setShopForm((f) => ({ ...f, shopTaxId: e.target.value }));
+                onDirtyChange(true);
+              }}
+              placeholder="501234567"
+              type="text"
+              value={shopForm.shopTaxId}
+            />
+          </Field>
+          <Field label={t("shop_locality")}>
+            <Input
+              id="shop-locality"
+              onChange={(e) => {
+                setShopForm((f) => ({ ...f, shopLocality: e.target.value }));
+                onDirtyChange(true);
+              }}
+              placeholder="Porto"
+              type="text"
+              value={shopForm.shopLocality}
+            />
+          </Field>
+        </div>
+        <div className="mt-6" hidden={isDemo}>
+          <Field hint={t("shop_mode_help")} label={t("shop_mode")}>
+            <Select
+              id="shop-mode"
+              onChange={(e) => {
+                setShopForm((f) => ({
+                  ...f,
+                  shopMode: e.target.value as "repair_shop" | "ponto_only",
+                }));
+                onDirtyChange(true);
+              }}
+              value={shopForm.shopMode}
+            >
+              <option value="repair_shop">{t("shop_mode_repair_shop")}</option>
+              <option value="ponto_only">{t("shop_mode_ponto_only")}</option>
+            </Select>
+          </Field>
         </div>
         <div className="mt-6">
           <Field label={t("shop_address")}>
@@ -333,7 +501,7 @@ export default function SettingsShopTab({
             />
           </Field>
         </div>
-        <div className="mt-6">
+        <div className="mt-6" hidden={isPontoOnly}>
           <Field
             hint={t(
               "shop_review_url_help",
@@ -353,7 +521,10 @@ export default function SettingsShopTab({
           </Field>
         </div>
       </div>
-      <div className="rounded-2xl bg-surface-container-low p-5">
+      <div
+        className="rounded-2xl bg-surface-container-low p-5"
+        hidden={isPontoOnly}
+      >
         <p className="mb-4 font-semibold text-on-surface text-sm">
           {t("regional_settings_label")}
         </p>
@@ -377,6 +548,7 @@ export default function SettingsShopTab({
               ))}
             </Select>
           </Field>
+          {!isPontoOnly && timezoneField}
           <Field label={t("currency")}>
             <Select
               id="shop-currency"
@@ -429,7 +601,45 @@ export default function SettingsShopTab({
         </div>
       </div>
 
-      <div className="rounded-2xl bg-surface-container-low p-5">
+      {isPontoOnly && (
+        <div className="rounded-2xl bg-surface-container-low p-5">
+          <p className="mb-4 font-semibold text-on-surface text-sm">
+            {t("regional_settings_label")}
+          </p>
+          {timezoneField}
+        </div>
+      )}
+
+      <div
+        className="rounded-2xl bg-surface-container-low p-5"
+        hidden={isPontoOnly}
+      >
+        <p className="mb-1 font-semibold text-on-surface text-sm">
+          {t("intake_terms_title")}
+        </p>
+        <p className="mb-4 font-label text-on-surface-variant text-xs">
+          {t("intake_terms_help")}
+        </p>
+        <Field label={t("intake_terms_label")}>
+          <Textarea
+            className="resize-y"
+            id="shop-intake-terms"
+            maxLength={4000}
+            onChange={(e) => {
+              setShopForm((f) => ({ ...f, intakeTerms: e.target.value }));
+              onDirtyChange(true);
+            }}
+            placeholder={t("intake.terms_text")}
+            rows={5}
+            value={shopForm.intakeTerms}
+          />
+        </Field>
+      </div>
+
+      <div
+        className="rounded-2xl bg-surface-container-low p-5"
+        hidden={isPontoOnly}
+      >
         <p className="mb-1 font-semibold text-on-surface text-sm">
           {t("print_settings_title")}
         </p>
@@ -508,7 +718,7 @@ export default function SettingsShopTab({
                   onChange={(e) => {
                     setShopForm((f) => ({
                       ...f,
-                      printerPort: Number(e.target.value) || 9100,
+                      printerPort: e.target.value,
                     }));
                     onDirtyChange(true);
                   }}
@@ -584,7 +794,7 @@ export default function SettingsShopTab({
         </div>
       </div>
 
-      <BackupStatusCard />
+      {!isPontoOnly && <BackupStatusCard />}
     </form>
   );
 }

@@ -6,6 +6,7 @@ import api, { getErrorMessage } from "@/lib/api";
 interface PartsCatalogState {
   clearError: () => void;
   createPart: (data: {
+    code?: string;
     name: string;
     category: string;
     defaultPrice: number;
@@ -36,6 +37,10 @@ interface PartsCatalogState {
   }) => Promise<void>;
   nextCursor: string | null;
   parts: PartsCatalog[];
+  stockValuation?: {
+    coverage: { known: number; total: number };
+    value: number;
+  } | null;
   togglePartActive: (id: string, isActive: boolean) => Promise<void>;
   totalCount: number;
   updatePart: (
@@ -44,25 +49,39 @@ interface PartsCatalogState {
   ) => Promise<PartsCatalog>;
 }
 
+let fetchSeq = 0;
+
 export const usePartsCatalogStore = create<PartsCatalogState>((set) => ({
   parts: [],
   totalCount: 0,
   nextCursor: null,
+  stockValuation: null,
   isLoading: false,
   isLoadingMore: false,
   error: null,
 
   fetchParts: async (params) => {
+    // Corrida de pesquisas: uma resposta lenta de um termo antigo não pode
+    // substituir a resposta do termo atual — só o pedido mais recente commita.
+    fetchSeq += 1;
+    const mySeq = fetchSeq;
     set({ isLoading: true, error: null });
     try {
       const res = await api.get("/parts", { params });
+      if (mySeq !== fetchSeq) {
+        return;
+      }
       set({
         parts: res.data.parts,
         nextCursor: res.data.nextCursor ?? null,
         totalCount: res.data.totalCount ?? 0,
+        stockValuation: res.data.stockValuation ?? null,
         isLoading: false,
       });
     } catch (err: unknown) {
+      if (mySeq !== fetchSeq) {
+        return;
+      }
       const message = getErrorMessage(err, i18n.t("errors.fetch_parts"));
       set({ isLoading: false, error: message });
     }
@@ -74,16 +93,26 @@ export const usePartsCatalogStore = create<PartsCatalogState>((set) => ({
       return;
     }
     set({ isLoadingMore: true });
+    const mySeq = fetchSeq;
     try {
       const res = await api.get("/parts", {
         params: { ...params, cursor: state.nextCursor },
       });
+      // Uma pesquisa nova entretanto invalida a página pedida ao filtro antigo.
+      if (mySeq !== fetchSeq) {
+        set({ isLoadingMore: false });
+        return;
+      }
       set((state) => ({
         parts: [...state.parts, ...(res.data.parts ?? [])],
         nextCursor: res.data.nextCursor ?? null,
         isLoadingMore: false,
       }));
     } catch (err: unknown) {
+      if (mySeq !== fetchSeq) {
+        set({ isLoadingMore: false });
+        return;
+      }
       const message = getErrorMessage(err, i18n.t("errors.fetch_parts"));
       set({ isLoadingMore: false, error: message });
     }

@@ -20,22 +20,43 @@ services:
     depends_on:
       db:
         condition: service_healthy
+    # /health toca na DB (SELECT 1); a imagem oven/bun não tem curl/wget.
+    # start_period cobre o boot + migrações no arranque.
+    healthcheck:
+      test: ["CMD-SHELL", "bun -e \"fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
     ports:
       - "4000:4000"
     env_file: .env
     environment:
+      # A imagem é de produção; sem isto um .env de desenvolvimento copiado
+      # do exemplo sobrepunha NODE_ENV e o contentor ficava saudável mas sem SPA.
+      NODE_ENV: production
+      # HTTPS LAN fica desligado por omissão neste ficheiro: publicar uma
+      # porta exige opt-in com docker-compose.lan-https.yml, depois de haver
+      # certificado configurado. O overlay repõe a porta pública real.
+      HTTPS_PORT: "4443"
+      LAN_HTTPS_PUBLIC_PORT: "0"
       DATABASE_URL: postgresql://reparilo:reparilo@db:5432/reparilo
+      BACKUP_DIR: /app/backups
+      BACKUP_HEARTBEAT_DIR: /app/backups-status
+      LAN_HTTPS_DIR: /app/lan-https
     volumes:
       - uploads:/app/uploads
-      # backup-status.service.ts reads UPLOAD_DIR/backups-status and
-      # UPLOAD_DIR/backups — mount the sidecar volumes there so the
-      # Settings → Backups indicator sees the heartbeat + dump count.
-      - backups-heartbeat:/app/uploads/backups-status
-      - backups:/app/uploads/backups
+      - lan-https-data:/app/lan-https
+      # Settings → Backups reads the sidecar's heartbeat + dump count.
+      # Read-only and OUTSIDE /app/uploads: everything under UPLOAD_DIR is
+      # reachable at /api/uploads/ by any logged-in user.
+      - backups-heartbeat:/app/backups-status:ro
+      - backups:/app/backups:ro
 
   db-backup:
     image: postgres:16-alpine
     restart: unless-stopped
+    env_file: .env
     depends_on:
       db:
         condition: service_healthy
@@ -57,7 +78,9 @@ services:
     volumes:
       - backups:/backups
       - backups-heartbeat:/backups-status
+      - backup-keys:/backup-keys
       - ./scripts/db-backup.sh:/scripts/run-backup.sh:ro
+      - ./scripts/db-backup-remote.sh:/scripts/db-backup-remote.sh:ro
       - ./scripts/db-restore.sh:/scripts/run-restore.sh:ro
       - ./scripts/db-restore-check.sh:/scripts/run-restore-check.sh:ro
     # Daily backup loop: one dump right after start, then every 24h.
@@ -66,7 +89,7 @@ services:
       - sh
       - -c
       - |
-        for i in 1 2 3 4 5; do apk add --no-cache bash >/dev/null 2>&1 && break; sleep 5; done
+        for i in 1 2 3 4 5; do apk add --no-cache bash age curl minisign >/dev/null 2>&1 && break; sleep 5; done
         if [ "${BACKUP_REMOTE_ENABLED:-false}" = "true" ]; then
           apk add --no-cache rclone >/dev/null 2>&1 || echo '[db-backup] WARN: rclone install failed'
         fi
@@ -75,8 +98,8 @@ services:
           sleep 86400
         done
 
-  # Optional WhatsApp local transport (Pro module "whatsapp-bot" +
-  # disclaimer in Settings). Evolution API v2 (Baileys) with its own
+  # Optional WhatsApp local transport (free — only the disclaimer in
+  # Settings is required). Evolution API v2 (Baileys) with its own
   # Postgres — it never touches the app database. Start with:
   #   docker compose --profile wa-local up -d
   # then set URL http://evolution:8080 + EVOLUTION_API_KEY in Settings.
@@ -145,7 +168,9 @@ services:
 
 volumes:
   pgdata:
+  lan-https-data:
   uploads:
   backups:
   backups-heartbeat:
+  backup-keys:
   evolution-data:

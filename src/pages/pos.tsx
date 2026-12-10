@@ -1,4 +1,5 @@
 import { PAYMENT_METHODS, type PaymentMethodType } from "@shared/constants";
+import type { MarginDetails } from "@shared/types/margin";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
@@ -6,12 +7,23 @@ import { Can } from "@/components/modules/can";
 import RestockHint from "@/components/pos/restock-hint";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
+import { Input } from "@/components/ui/input";
 import { CardSkeleton } from "@/components/ui/skeleton";
+import { useCan } from "@/hooks/use-can";
 import { useDebounce } from "@/hooks/use-debounce";
 import { useFormatCurrency } from "@/hooks/use-format-currency";
 import { useModalEffects } from "@/hooks/use-modal-effects";
-import type { ApiError } from "@/lib/api";
-import { fetchInvoicingStatus, issueSaleInvoice } from "@/lib/api-invoicing";
+import api, {
+  type ApiError,
+  isInvoicingCustomerSyncError,
+  isResponselessRequestError,
+} from "@/lib/api";
+import {
+  fetchInvoicingStatus,
+  issueSaleInvoice,
+  recheckInvoiceSettlement,
+} from "@/lib/api-invoicing";
+import { fetchAllPurchasedTradeIns, type TradeIn } from "@/lib/api-trade-ins";
 import { printSaleReceipt, usesThermalPrinter } from "@/lib/print";
 import { usePartsCatalogStore } from "@/stores/parts-catalog";
 import { useSalesStore } from "@/stores/sales";
@@ -42,12 +54,110 @@ function applyCashChange<T extends { amount: number; method: string }>(
   return paymentsToSend;
 }
 
+function positiveResalePrice(value: string | null | undefined): number | null {
+  const price = Number(value);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+function priceCents(value: number | string | null | undefined): number | null {
+  const price = positiveResalePrice(
+    value === null || value === undefined ? null : String(value)
+  );
+  return price === null ? null : Math.round(price * 100);
+}
+
+interface CompletedSaleSummary {
+  margin?: MarginDetails;
+  saleCode: string;
+  total: number | string;
+}
+
+function SaleCompletedDialog({
+  fmt,
+  onClose,
+  sale,
+  t,
+}: {
+  fmt: (value: number) => string;
+  onClose: () => void;
+  sale: CompletedSaleSummary;
+  t: (key: string, opts?: Record<string, unknown>) => string;
+}) {
+  const dialogRef = useRef<HTMLDivElement>(null);
+  useModalEffects(true, onClose, dialogRef);
+  const incompleteMarginLabel =
+    sale.margin?.incompleteReason === "unknown_document_tax_rate"
+      ? t("margin_unknown_document_tax_rate")
+      : t("margin_incomplete");
+  return (
+    <div
+      aria-modal="true"
+      className="fixed inset-0 z-50 flex items-center justify-center px-4"
+      role="dialog"
+    >
+      <button
+        aria-label={t("close_modal")}
+        className="pointer-events-none absolute inset-0 bg-overlay"
+        onClick={onClose}
+        tabIndex={-1}
+        type="button"
+      />
+      <div
+        className="modal-surface pointer-events-auto relative z-10 w-full max-w-sm rounded-xl bg-surface-container-lowest p-6 shadow-2xl"
+        ref={dialogRef}
+      >
+        <h2 className="font-bold font-headline text-lg text-on-surface">
+          {t("pos.sale_completed", { code: sale.saleCode })}
+        </h2>
+        <div className="mt-4 space-y-3">
+          <div className="flex items-baseline justify-between">
+            <span className="font-label text-on-surface-variant text-xs uppercase">
+              {t("pos.total")}
+            </span>
+            <span className="font-bold text-on-surface">
+              {fmt(Number(sale.total))}
+            </span>
+          </div>
+          {sale.margin && (
+            <>
+              <div className="flex items-baseline justify-between">
+                <span className="font-label text-on-surface-variant text-xs uppercase">
+                  {t("jobs_detail_margin")}
+                </span>
+                <span className="font-bold text-on-surface">
+                  {sale.margin.amount === null
+                    ? incompleteMarginLabel
+                    : fmt(sale.margin.amount)}
+                </span>
+              </div>
+              <p className="text-right text-on-surface-variant text-xs">
+                {t("margin_coverage", {
+                  known: sale.margin.coverage.known,
+                  total: sale.margin.coverage.total,
+                })}
+              </p>
+            </>
+          )}
+        </div>
+        <div className="mt-5 flex justify-end">
+          <Button onClick={onClose} type="button">
+            {t("close")}
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function issueInvoiceToast(
   saleId: string,
-  t: (key: string, opts?: Record<string, unknown>) => string
+  t: (key: string, opts?: Record<string, unknown>) => string,
+  canRecheckSettlement: boolean
 ) {
+  const pendingToastId = `sale-invoice-pending-${saleId}`;
   issueSaleInvoice(saleId)
     .then((inv) => {
+      toast.dismiss(pendingToastId);
       toast.success(
         t("pos.invoice_issued", { number: inv.number ?? "—" }),
         inv.permalink
@@ -59,14 +169,98 @@ function issueInvoiceToast(
             }
           : undefined
       );
+      // A FS finalizada é válida mesmo sem liquidação — mas fica «por
+      // pagar» no serviço de faturação até a app confirmar/liquidar.
+      if (inv.settled === false) {
+        const settlementToastId = toast.warning(
+          canRecheckSettlement
+            ? t("pos.invoice_settle_failed")
+            : t("pos.invoice_settle_failed_handoff"),
+          {
+            ...(canRecheckSettlement
+              ? {
+                  action: {
+                    label: t("payments.invoice_settlement_recheck"),
+                    onClick: (event) => {
+                      // Sem preventDefault o Sonner fecha o aviso ao primeiro
+                      // clique e a recuperação desaparece se a liquidação
+                      // continuar pendente ou o pedido falhar.
+                      event.preventDefault();
+                      recheckInvoiceSettlement(inv.docType, inv.docId)
+                        .then((result) => {
+                          if (result.settled) {
+                            toast.dismiss(settlementToastId);
+                            toast.success(
+                              t("payments.invoice_settlement_confirmed")
+                            );
+                          } else {
+                            toast.warning(
+                              t("payments.invoice_settlement_still_pending")
+                            );
+                          }
+                        })
+                        .catch(() => {
+                          toast.error(
+                            t("payments.invoice_settlement_recheck_failed")
+                          );
+                        });
+                    },
+                  },
+                }
+              : {}),
+            duration: Number.POSITIVE_INFINITY,
+          }
+        );
+      }
     })
     .catch((e: unknown) => {
       const code = (e as ApiError & { code?: string }).code;
-      toast.error(
-        code === "ALREADY_INVOICED"
-          ? t("pos.invoice_already")
-          : t("pos.invoice_failed")
-      );
+      const messages: Record<string, string> = {
+        ALREADY_INVOICED: t("pos.invoice_already"),
+        INVOICING_OUTCOME_UNKNOWN: t("errors.invoice_outcome_unknown"),
+      };
+      if (
+        code === "INVOICING_OUTCOME_UNKNOWN" ||
+        isResponselessRequestError(e)
+      ) {
+        // Pendência fiscal exige decisão do operador: não pode desaparecer
+        // ao fim de cinco segundos como um aviso informativo.
+        toast.error(t("pos.invoice_pending"), {
+          action: {
+            label: t("invoicing.retry_pending"),
+            onClick: (event) => {
+              // Impede o Sonner de fechar o aviso durante o retry; ele só
+              // sai quando a emissão fica resolvida ou por escolha do operador.
+              event.preventDefault();
+              issueInvoiceToast(saleId, t, canRecheckSettlement);
+            },
+          },
+          duration: Number.POSITIVE_INFINITY,
+          id: pendingToastId,
+        });
+        return;
+      }
+      if (code === "ALREADY_INVOICED") {
+        toast.dismiss(pendingToastId);
+      }
+      if (isInvoicingCustomerSyncError(e)) {
+        // Falha definitiva ANTES de criar documento: a tentativa é segura
+        // de repetir, mas a venda fica sem fatura se o operador perder o
+        // aviso — por isso o erro é persistente e traz ação de retry.
+        toast.error(t("errors.invoice_customer_sync_failed"), {
+          action: {
+            label: t("invoicing.retry_pending"),
+            onClick: (event) => {
+              event.preventDefault();
+              issueInvoiceToast(saleId, t, canRecheckSettlement);
+            },
+          },
+          duration: Number.POSITIVE_INFINITY,
+          id: pendingToastId,
+        });
+        return;
+      }
+      toast.error(messages[code ?? ""] ?? t("pos.invoice_failed"));
     });
 }
 
@@ -78,6 +272,7 @@ export default function PosPage() {
     cartTotal,
     addCatalogPart,
     addCustomItem,
+    addTradeInItem,
     updateQuantity,
     removeLine,
     clearCart,
@@ -86,10 +281,18 @@ export default function PosPage() {
   } = useSalesStore();
 
   const { parts, isLoading, fetchParts } = usePartsCatalogStore();
+  const canOverridePrice = useCan({ parts: ["overridePrice"] });
+  const canRecheckSettlement = useCan({ payments: ["create"] });
 
   const [search, setSearch] = useState("");
   const debounced = useDebounce(search, 300);
   const [showCustomForm, setShowCustomForm] = useState(false);
+  const [completedSale, setCompletedSale] =
+    useState<CompletedSaleSummary | null>(null);
+  const [tradeIns, setTradeIns] = useState<TradeIn[]>([]);
+  const [tradeInPrices, setTradeInPrices] = useState<Record<string, string>>(
+    {}
+  );
   const [customName, setCustomName] = useState("");
   const [customPrice, setCustomPrice] = useState("");
   const [customQty, setCustomQty] = useState("1");
@@ -108,19 +311,38 @@ export default function PosPage() {
   const [invoicingReady, setInvoicingReady] = useState(false);
   const customFormRef = useRef<HTMLDivElement>(null);
   const checkoutRef = useRef<HTMLDivElement>(null);
+  const latestCheckout = useRef(0);
+  const checkoutPendingRef = useRef(false);
+  const [checkoutPending, setCheckoutPending] = useState(false);
   const cartRef = useRef<HTMLDivElement>(null);
+  const closeCheckout = useCallback(() => {
+    latestCheckout.current += 1;
+    setShowCheckout(false);
+  }, []);
   useModalEffects(
     showCustomForm,
     () => setShowCustomForm(false),
     customFormRef
   );
-  useModalEffects(showCheckout, () => setShowCheckout(false), checkoutRef);
+  useModalEffects(showCheckout, closeCheckout, checkoutRef);
+
+  const loadTradeIns = useCallback(async (): Promise<TradeIn[] | null> => {
+    try {
+      const items = await fetchAllPurchasedTradeIns();
+      setTradeIns(items);
+      return items;
+    } catch {
+      setTradeIns([]);
+      return null;
+    }
+  }, []);
 
   useEffect(() => {
+    loadTradeIns();
     fetchInvoicingStatus()
       .then((s) => setInvoicingReady(s.enabled && s.module))
       .catch(() => setInvoicingReady(false));
-  }, []);
+  }, [loadTradeIns]);
 
   useEffect(() => {
     fetchParts({ isActive: true, search: debounced || undefined, limit: 20 });
@@ -175,29 +397,96 @@ export default function PosPage() {
     setPayMethod("CASH");
   }, [payAmount, payMethod, payReference]);
 
+  const openCheckout = useCallback(() => {
+    latestCheckout.current += 1;
+    setPayments([]);
+    setPayAmount(cartTotal > 0 ? String(cartTotal) : "");
+    setShowCheckout(true);
+  }, [cartTotal]);
+
+  const validateTradeInPrices = useCallback(
+    async (receiptTab: Window | null, checkoutId: number): Promise<boolean> => {
+      if (!cart.some((line) => line.tradeInId)) {
+        return true;
+      }
+      const latestTradeIns = await loadTradeIns();
+      if (checkoutId !== latestCheckout.current) {
+        receiptTab?.close();
+        return false;
+      }
+      if (!latestTradeIns) {
+        receiptTab?.close();
+        toast.error(t("pos.checkout_failed"));
+        return false;
+      }
+      const latestTradeInById = new Map(
+        latestTradeIns.map((tradeIn) => [tradeIn.id, tradeIn])
+      );
+      const priceChanged = cart.some((line) => {
+        if (!line.tradeInId) {
+          return false;
+        }
+        const latest = latestTradeInById.get(line.tradeInId);
+        return (
+          priceCents(line.seenResalePrice) !== priceCents(latest?.resalePrice)
+        );
+      });
+      if (!priceChanged) {
+        return true;
+      }
+      receiptTab?.close();
+      toast.error(t("errors.trade_in_resale_price_changed"));
+      return false;
+    },
+    [cart, loadTradeIns, t]
+  );
+
   const handleCheckout = useCallback(async () => {
+    if (checkoutPendingRef.current) {
+      return;
+    }
+    checkoutPendingRef.current = true;
+    setCheckoutPending(true);
+    const checkoutId = ++latestCheckout.current;
     // window.open after `await` is popup-blocked — reserve the tab now.
     // With a configured ESC/POS printer the server prints directly, no tab.
     const thermal = usesThermalPrinter();
     const receiptTab = thermal ? null : window.open("", "_blank");
     try {
+      if (!(await validateTradeInPrices(receiptTab, checkoutId))) {
+        return;
+      }
       const paymentsToSend = applyCashChange(payments, changeDue);
       const sale = await checkout(paymentsToSend.filter((p) => p.amount > 0));
       toast.success(t("pos.sale_completed", { code: sale.saleCode }), {
         action: invoicingReady
           ? {
               label: t("pos.issue_invoice"),
-              onClick: () => issueInvoiceToast(sale.id, t),
+              onClick: () =>
+                issueInvoiceToast(sale.id, t, canRecheckSettlement),
             }
           : undefined,
       });
       setShowCheckout(false);
       setPayments([]);
+      loadTradeIns();
       if (thermal) {
         printSaleReceipt(sale.id);
       } else if (receiptTab) {
         receiptTab.location.href = `/api/sales/${sale.id}/receipt`;
       }
+      api
+        .get(`/sales/${sale.id}`)
+        .then((detail) => {
+          if (checkoutId === latestCheckout.current) {
+            setCompletedSale(detail.data as CompletedSaleSummary);
+          }
+        })
+        .catch(() => {
+          if (checkoutId === latestCheckout.current) {
+            setCompletedSale(null);
+          }
+        });
     } catch (err: unknown) {
       receiptTab?.close();
       const apiErr = err as ApiError & { message?: string };
@@ -207,8 +496,20 @@ export default function PosPage() {
       } else {
         toast.error(apiErr?.message ?? t("pos.checkout_failed"));
       }
+    } finally {
+      checkoutPendingRef.current = false;
+      setCheckoutPending(false);
     }
-  }, [checkout, payments, changeDue, invoicingReady, t]);
+  }, [
+    checkout,
+    payments,
+    changeDue,
+    invoicingReady,
+    loadTradeIns,
+    validateTradeInPrices,
+    t,
+    canRecheckSettlement,
+  ]);
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6 pb-28 sm:px-6 lg:pb-6">
@@ -293,6 +594,80 @@ export default function PosPage() {
             </div>
           )}
 
+          {tradeIns.length > 0 && (
+            <div className="mt-4 rounded-xl bg-surface-container-low p-3">
+              <p className="mb-2 font-bold font-headline text-on-surface text-sm">
+                {t("pos.used_tradeins")}
+              </p>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {tradeIns.map((ti) => {
+                  const inCart = cart.some((line) => line.tradeInId === ti.id);
+                  const resalePrice = positiveResalePrice(ti.resalePrice);
+                  const priceText =
+                    tradeInPrices[ti.id] ??
+                    (resalePrice === null ? "" : (ti.resalePrice ?? ""));
+                  const price = Number(priceText.replace(",", "."));
+                  const missingResalePrice = resalePrice === null;
+                  const validPrice =
+                    priceText.trim() !== "" &&
+                    Number.isFinite(price) &&
+                    price > 0;
+                  return (
+                    <div
+                      className="rounded-lg bg-surface-container p-2"
+                      key={ti.id}
+                    >
+                      <span className="block font-semibold text-on-surface text-sm">
+                        {ti.deviceBrand} {ti.deviceModel}
+                      </span>
+                      <span className="text-on-surface-variant text-xs">
+                        {ti.code}
+                      </span>
+                      <div className="mt-2 flex gap-2">
+                        <Input
+                          aria-label={t("pos.tradein_price_prompt", {
+                            device: `${ti.deviceBrand} ${ti.deviceModel}`,
+                          })}
+                          className="min-h-10 w-0 flex-1 rounded-lg bg-surface-container-lowest px-2 text-on-surface text-sm"
+                          disabled={inCart || !canOverridePrice}
+                          inputMode="decimal"
+                          onChange={(e) =>
+                            setTradeInPrices((prev) => ({
+                              ...prev,
+                              [ti.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="0,00"
+                          value={priceText}
+                        />
+                        <button
+                          className="min-h-10 rounded-lg bg-primary px-3 font-bold text-on-primary text-xs disabled:opacity-40"
+                          disabled={inCart || !validPrice}
+                          onClick={() =>
+                            addTradeInItem({
+                              name: `${ti.deviceBrand} ${ti.deviceModel} (${ti.code})`,
+                              seenResalePrice: resalePrice,
+                              tradeInId: ti.id,
+                              unitPrice: price,
+                            })
+                          }
+                          type="button"
+                        >
+                          {t("pos.add_to_cart")}
+                        </button>
+                      </div>
+                      {missingResalePrice && (
+                        <p className="mt-2 text-error text-xs">
+                          {t("errors.trade_in_resale_price_required")}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <button
             className="mt-4 inline-flex min-h-[44px] items-center gap-2 rounded-xl bg-surface-container-high px-4 font-bold font-headline text-on-surface text-sm hover:bg-surface-container-highest"
             onClick={() => setShowCustomForm(true)}
@@ -361,8 +736,9 @@ export default function PosPage() {
                     }
                     className="flex min-h-[44px] min-w-[44px] items-center justify-center rounded-lg bg-surface-container-highest text-on-surface disabled:cursor-not-allowed disabled:opacity-30"
                     disabled={
-                      line.stockQuantity !== null &&
-                      line.quantity >= line.stockQuantity
+                      Boolean(line.tradeInId) ||
+                      (line.stockQuantity !== null &&
+                        line.quantity >= line.stockQuantity)
                     }
                     onClick={() => updateQuantity(idx, line.quantity + 1)}
                     type="button"
@@ -395,11 +771,7 @@ export default function PosPage() {
             <button
               className="mt-4 w-full rounded-xl bg-primary py-3 font-bold font-headline text-on-primary text-sm disabled:opacity-50"
               disabled={cart.length === 0}
-              onClick={() => {
-                setPayments([]);
-                setPayAmount(cartTotal > 0 ? String(cartTotal) : "");
-                setShowCheckout(true);
-              }}
+              onClick={openCheckout}
               type="button"
             >
               {t("pos.checkout")}
@@ -450,7 +822,7 @@ export default function PosPage() {
             type="button"
           />
           <div
-            className="modal-surface relative z-10 w-full max-w-sm rounded-xl bg-surface-container-lowest p-6 shadow-2xl"
+            className="modal-surface pointer-events-auto relative z-10 w-full max-w-sm rounded-xl bg-surface-container-lowest p-6 shadow-2xl"
             ref={customFormRef}
           >
             <h2 className="font-bold font-headline text-lg text-on-surface">
@@ -532,7 +904,7 @@ export default function PosPage() {
           <button
             aria-label={t("close_modal")}
             className="absolute inset-0 bg-overlay"
-            onClick={() => setShowCheckout(false)}
+            onClick={closeCheckout}
             type="button"
           />
           <div
@@ -642,16 +1014,12 @@ export default function PosPage() {
             </div>
 
             <div className="flex justify-end gap-3 border-outline-variant border-t px-6 py-4">
-              <Button
-                onClick={() => setShowCheckout(false)}
-                type="button"
-                variant="secondary"
-              >
+              <Button onClick={closeCheckout} type="button" variant="secondary">
                 {t("cancel")}
               </Button>
               <Button
-                disabled={!canComplete}
-                loading={isCheckingOut}
+                disabled={!canComplete || checkoutPending || isCheckingOut}
+                loading={checkoutPending || isCheckingOut}
                 onClick={handleCheckout}
                 type="button"
               >
@@ -660,6 +1028,15 @@ export default function PosPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {completedSale && (
+        <SaleCompletedDialog
+          fmt={fmt}
+          onClose={() => setCompletedSale(null)}
+          sale={completedSale}
+          t={t}
+        />
       )}
     </div>
   );

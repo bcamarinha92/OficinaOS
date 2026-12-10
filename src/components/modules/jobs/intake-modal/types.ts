@@ -7,7 +7,9 @@ export type CheckState = "ok" | "fail" | null;
 export type IntakeChecklist = Record<string, CheckState>;
 
 export interface IntakeFormData {
-  accessories: string[];
+  // Free text: whatever the receptionist writes came/stayed with the
+  // device ("carregador original, caixa, ecrã antigo p/ reutilizar").
+  accessories: string;
   brand: string;
   brandId: string;
   checklist: IntakeChecklist;
@@ -26,6 +28,7 @@ export interface IntakeFormData {
   imei: string;
   isUrgent: boolean;
   isWarrantyReturn: boolean;
+  loanerDeviceId: string;
   loanerNote: string;
   model: string;
   modelId: string;
@@ -37,15 +40,6 @@ export interface IntakeFormData {
 }
 
 export const MAX_PHOTOS = 5;
-
-export const INTAKE_ACCESSORY_ITEMS = [
-  "charger",
-  "case",
-  "simCard",
-  "sdCard",
-  "box",
-  "other",
-] as const;
 
 export const INTAKE_CHECK_ITEMS = [
   "powersOn",
@@ -71,7 +65,7 @@ export function defaultDeliveryDatetime(now: Date = new Date()): string {
 }
 
 export const INITIAL_FORM: IntakeFormData = {
-  accessories: [],
+  accessories: "",
   brand: "",
   brandId: "",
   checklist: {},
@@ -86,6 +80,7 @@ export const INITIAL_FORM: IntakeFormData = {
   deposit: "",
   deviceCategory: "phone",
   hasLoanerDevice: false,
+  loanerDeviceId: "",
   loanerNote: "",
   estimatedCost: "",
   estimatedDelivery: defaultDeliveryDatetime(),
@@ -100,7 +95,16 @@ export const INITIAL_FORM: IntakeFormData = {
 };
 
 export interface IntakeModalProps {
+  /**
+   * Shop clauses resolved once per intake: string = custom terms,
+   * null = app default, undefined = still loading (signing disabled).
+   */
+  intakeTerms?: string | null;
+  /** Terms fetch failed — signing stays disabled until a retry succeeds. */
+  intakeTermsFailed?: boolean;
   onClose: () => void;
+  /** Re-run the terms fetch after a failure. */
+  onRetryIntakeTerms?: () => void;
   onSubmit: (data: IntakeFormData) => Promise<void>;
   open: boolean;
   /** Pre-checked intake request conversion — merged over INITIAL_FORM on open. */
@@ -147,6 +151,7 @@ const SERVER_FIELD_MAP: Record<string, ServerFieldTarget> = {
   estimatedCost: ["estimatedCost", 2],
   estimatedDate: ["estimatedDelivery", 2],
   hasLoanerDevice: ["hasLoanerDevice", 2],
+  loanerDeviceId: ["loanerDeviceId", 2],
   loanerNote: ["loanerNote", 2],
   imei: ["imei", 1],
   intakeChecklist: ["checklist", 2],

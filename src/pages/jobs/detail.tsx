@@ -1,5 +1,6 @@
 import { isImeiCategory } from "@shared/constants/device-categories";
 import type { Customer, Job } from "@shared/types";
+import type { JobMarginDetails } from "@shared/types/margin";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, useParams } from "react-router";
@@ -7,6 +8,7 @@ import { toast } from "sonner";
 import { Can } from "@/components/modules/can";
 import EditCustomerDialog from "@/components/modules/customers/edit-customer-dialog";
 import CostSummary from "@/components/modules/jobs/cost-summary";
+import JobExternalRepairsSection from "@/components/modules/jobs/job-external-repairs-section";
 import JobIntakeChips from "@/components/modules/jobs/job-intake-chips";
 import JobNotesSection from "@/components/modules/jobs/job-notes-section";
 import JobPartsSection from "@/components/modules/jobs/job-parts-section";
@@ -18,11 +20,13 @@ import JobReferralsSection from "@/components/modules/jobs/job-referrals-section
 import JobRepairsSection from "@/components/modules/jobs/job-repairs-section";
 import JobReturnsHistorySection from "@/components/modules/jobs/job-returns-history-section";
 import JobWaitingPartsSection from "@/components/modules/jobs/job-waiting-parts-section";
+import LoanerSignatureDialog from "@/components/modules/jobs/loaner-signature-dialog";
 import StatusHistoryTimeline from "@/components/modules/jobs/status-history-timeline";
 import StatusPopover from "@/components/modules/jobs/status-popover";
 import TechnicianSelect from "@/components/modules/jobs/technician-select";
 import CreateWizardModal from "@/components/modules/returns/create-wizard-modal";
 import { RecordWorkflow } from "@/components/modules/tasks/record-workflow";
+import { TradeListingAction } from "@/components/modules/trade/trade-listing-action";
 import { Icon } from "@/components/ui/icon";
 import { useFormatCurrency } from "@/hooks/use-format-currency";
 import { copyTextToClipboard } from "@/lib/clipboard";
@@ -54,9 +58,94 @@ function UrgentBadge({ visible }: { visible: boolean }) {
   );
 }
 
+type LoanerSignState = "none" | "signed" | "stale";
+
+const LOANER_SIGN_META: Record<
+  LoanerSignState,
+  { className: string; icon: string; labelKey: string }
+> = {
+  none: {
+    className:
+      "border-outline-variant/60 bg-surface-container-lowest text-on-surface-variant hover:bg-surface-container hover:text-on-surface",
+    icon: "draw",
+    labelKey: "jobs_detail_loaner_sign",
+  },
+  signed: {
+    className:
+      "border-success/60 bg-success-container/40 text-on-surface hover:bg-success-container/60",
+    icon: "check_circle",
+    labelKey: "jobs_detail_loaner_signed",
+  },
+  stale: {
+    className:
+      "border-tertiary/60 bg-tertiary-container/40 text-on-surface hover:bg-tertiary-container/60",
+    icon: "warning",
+    labelKey: "jobs_detail_loaner_sign_outdated",
+  },
+};
+
+/** Standalone A4 term print + digital signature — only when a loaner went out. */
+function LoanerAgreementButton({
+  job,
+  onSigned,
+}: {
+  job: Job;
+  onSigned: () => void;
+}) {
+  const { t } = useTranslation();
+  const [signOpen, setSignOpen] = useState(false);
+  if (!job.hasLoanerDevice) {
+    return null;
+  }
+  // Three states: nothing signed, a signature that still covers the current
+  // agreement, or a stored signature the document has drifted away from —
+  // the print falls back to a paper line in that last case, so the badge
+  // must invite a re-sign instead of claiming "signed".
+  const hasSignature = Boolean(job.loanerAgreementSignatureDataUrl);
+  const signedValid = hasSignature && job.loanerSignatureValid === true;
+  const signedStale = hasSignature && !signedValid;
+  let signState: LoanerSignState = "none";
+  if (signedValid) {
+    signState = "signed";
+  } else if (signedStale) {
+    signState = "stale";
+  }
+  const signMeta = LOANER_SIGN_META[signState];
+  return (
+    <>
+      <button
+        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container-lowest px-4 font-medium text-on-surface-variant text-sm transition-colors hover:bg-surface-container hover:text-on-surface"
+        onClick={() =>
+          window.open(`/api/receipts/${job.id}/loaner-agreement`, "_blank")
+        }
+        type="button"
+      >
+        <Icon className="text-[18px]" name="description" />
+        {t("jobs_detail_print_loaner")}
+      </button>
+      <Can perm={{ jobs: ["edit"] }}>
+        <button
+          className={`inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border px-4 font-medium text-sm transition-colors ${signMeta.className}`}
+          onClick={() => setSignOpen(true)}
+          type="button"
+        >
+          <Icon className="text-[18px]" name={signMeta.icon} />
+          {t(signMeta.labelKey)}
+        </button>
+      </Can>
+      <LoanerSignatureDialog
+        jobId={job.id}
+        onClose={() => setSignOpen(false)}
+        onSigned={onSigned}
+        open={signOpen}
+      />
+    </>
+  );
+}
+
 /** Loaned-device spec cell — hidden unless a loaner was given at intake. */
 function LoanerSpec({ job }: { job: Job }) {
-  const { t } = useTranslation();
+  const { i18n, t } = useTranslation();
   if (!job.hasLoanerDevice) {
     return null;
   }
@@ -68,14 +157,74 @@ function LoanerSpec({ job }: { job: Job }) {
       <p className="mt-0.5 font-bold font-headline text-lg text-on-surface">
         {job.loanerNote || t("jobs_detail_loaner_yes")}
       </p>
+      {job.loanerDeviceId && (
+        <p
+          className={`mt-0.5 font-label text-xs ${
+            job.loanerReturnedAt ? "text-success" : "text-tertiary"
+          }`}
+        >
+          {job.loanerReturnedAt
+            ? t("jobs_detail_loaner_returned", {
+                date: new Date(job.loanerReturnedAt).toLocaleDateString(
+                  i18n.language
+                ),
+              })
+            : t("jobs_detail_loaner_out")}
+        </p>
+      )}
     </div>
   );
 }
 
+/** Payload do ecrã «Faturar» — construído fora do render para não
+ * inflacionar a complexidade do componente. */
+function buildFaturarJob(job: Job, balanceDue: number, deposit: number) {
+  return {
+    balanceDue,
+    customerEmail: job.customer?.email ?? null,
+    customerName: job.customer?.name ?? "",
+    depositAmount: deposit,
+    deviceModel: job.device?.model ?? "",
+    hasLoanerDevice: Boolean(job.hasLoanerDevice),
+    id: job.id,
+    invoiceIssuingAt:
+      (job as { invoiceIssuingAt?: string | null }).invoiceIssuingAt ?? null,
+    jobCode: job.jobCode,
+    lines: [
+      ...(job.repairs ?? []).map((r) => ({
+        kind: "repair" as const,
+        name: r.repairName,
+        quantity: 1,
+        total: toNum(r.price),
+        unitPrice: toNum(r.price),
+        marginScheme: false,
+      })),
+      ...(job.partsUsed ?? []).map((pt) => ({
+        kind: "part" as const,
+        name: pt.partName,
+        quantity: pt.quantity,
+        total: toNum(pt.totalCost),
+        unitPrice: toNum(pt.unitPrice),
+        marginScheme: pt.taxExemptionReason === "M13" || Boolean(pt.tradeInId),
+        isAccessory: Boolean((pt as { isAccessory?: boolean }).isAccessory),
+      })),
+    ],
+    loanerNote: job.loanerNote ?? null,
+    loanerReturnedAt:
+      (job as { loanerReturnedAt?: string | null }).loanerReturnedAt ?? null,
+    paymentOnDeliveryMethod: job.paymentOnDeliveryMethod ?? null,
+    status: job.status,
+  };
+}
+
 function invoiceProps(job: Job) {
   return {
+    invoiceDocId: job.invoiceDocId ?? null,
+    invoiceDocType:
+      job.invoiceDocType === "FR" ? ("FR" as const) : ("FS" as const),
     invoiceNumber: job.invoiceNumber ?? null,
     invoicePermalink: job.invoicePermalink ?? null,
+    invoiceSettlementPending: job.invoiceSettlementPending === true,
     invoiced: Boolean(job.invoiceDocId),
   };
 }
@@ -184,7 +333,10 @@ export default function JobDetailPage() {
     };
   }, [job]);
 
-  if (loading) {
+  // Full skeleton only for the first load — `fetchJob` also runs as the
+  // onChanged refetch for every section below, and flashing the skeleton on
+  // each refetch wipes the page the user is looking at.
+  if (loading && !job) {
     return (
       <div className="mx-auto max-w-3xl animate-pulse px-4 py-6 sm:px-6 lg:max-w-4xl">
         <div className="h-5 w-32 rounded bg-surface-container-high" />
@@ -215,7 +367,7 @@ export default function JobDetailPage() {
     );
   }
 
-  if (error || !job) {
+  if (!job) {
     return (
       <div className="py-20 text-center">
         <Icon className="text-3xl text-error" name="error" />
@@ -253,13 +405,22 @@ export default function JobDetailPage() {
   const deposit = toNum(job.depositAmount);
   const paidTotal = toNum(job.paidTotal);
   const estimate = optionalAmount(job.estimatedCost);
-  const balanceDue = Math.max(
-    0,
-    partsTotal + repairsTotal - deposit - paidTotal
-  );
-  const finalCost = partsTotal + repairsTotal - deposit;
+  const invoiceDiscount =
+    toNum(
+      (job as { invoiceDiscountCents?: number | null }).invoiceDiscountCents
+    ) / 100;
+  // Arredondado a cêntimos como o servidor — uma soma de floats com
+  // desconto podia dar 0,0000001 e ativar controles errados.
+  const balanceDue =
+    Math.round(
+      Math.max(
+        0,
+        partsTotal + repairsTotal - invoiceDiscount - deposit - paidTotal
+      ) * 100
+    ) / 100;
+  const finalCost = partsTotal + repairsTotal - invoiceDiscount - deposit;
   const jobMargin = (job as Record<string, unknown>).margin as
-    | number
+    | JobMarginDetails
     | undefined;
 
   return (
@@ -409,6 +570,7 @@ export default function JobDetailPage() {
             onChanged={fetchJob}
             published={portalPublished}
           />
+          <TradeListingAction source="job" sourceId={job.id} />
           <button
             className="inline-flex min-h-[44px] items-center gap-1.5 rounded-xl border border-outline-variant/60 bg-surface-container-lowest px-4 font-medium text-on-surface-variant text-sm transition-colors hover:bg-surface-container hover:text-on-surface"
             onClick={() =>
@@ -419,6 +581,13 @@ export default function JobDetailPage() {
             <Icon className="text-[18px]" name="label" />
             {t("jobs_detail_print_label")}
           </button>
+          <LoanerAgreementButton
+            job={job}
+            onSigned={() => {
+              toast.success(t("jobs_detail_loaner_sign_success"));
+              fetchJob();
+            }}
+          />
           <Can perm={{ returns: ["create"] }}>
             {job.status === "DELIVERED" && (
               <button
@@ -487,7 +656,10 @@ export default function JobDetailPage() {
           <h2 className="mb-4 font-bold font-headline text-base text-on-surface">
             {t("jobs_detail_history")}
           </h2>
-          <StatusHistoryTimeline jobId={job.id} />
+          <StatusHistoryTimeline
+            jobId={job.id}
+            refreshKey={String(job.updatedAt)}
+          />
         </div>
       </div>
 
@@ -514,10 +686,12 @@ export default function JobDetailPage() {
       <div className="mt-8 rounded-2xl bg-surface-container p-6">
         <JobPaymentsSection
           balanceDue={balanceDue}
+          faturarJob={buildFaturarJob(job, balanceDue, deposit)}
           {...invoiceProps(job)}
           jobId={job.id}
           onChanged={() => fetchJob()}
           paymentOnDeliveryMethod={job.paymentOnDeliveryMethod ?? null}
+          refreshKey={String(job.updatedAt)}
           status={job.status}
         />
       </div>
@@ -538,6 +712,18 @@ export default function JobDetailPage() {
             {t("rmas.title")}
           </Link>
         </Can>
+      </div>
+
+      {/* ── Reparação externa — garantia ou reparador terceiro ── */}
+      <div className="mt-8 rounded-2xl bg-surface-container p-6">
+        <JobExternalRepairsSection
+          jobId={job.id}
+          jobStatus={job.status}
+          // key força remount ao trocar de ordem — um diálogo de envio
+          // deixado aberto via Ctrl+K não grava dados na ordem seguinte.
+          key={job.id}
+          onChanged={() => fetchJob()}
+        />
       </div>
 
       {/* ── Notes ── */}

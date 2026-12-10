@@ -9,10 +9,11 @@ import {
   userIdParamSchema,
   userListQuerySchema,
 } from "@shared/schemas/auth.schema";
-import type { FastifyPluginAsync } from "fastify";
+import type { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { assertNotDemoMode } from "../lib/demo.js";
 import { requirePermission } from "../middlewares/rbac.js";
 import { deleteAvatar, uploadAvatar } from "../services/avatar.service.js";
+import { pushPontoCloudConfig } from "../services/ponto/config-sync.js";
 import {
   createUser as createUserSvc,
   getActivity,
@@ -31,8 +32,70 @@ import {
   resolveZodErrors,
 } from "../utils/resolve-validation-messages.js";
 
+const PONTO_CLOUD_USER_FIELDS = [
+  "externalWork",
+  "phoneE164",
+  "pontoEnabled",
+  "pontoSmsAllowed",
+] as const;
+
+// Configuração de staff que um utilizador não pode mudar a si mesmo
+// (mesma lógica dos campos PONTO_CLOUD_USER_FIELDS, mas inclui campos
+// locais como os dias de teletrabalho).
+
+function touchesPontoCloudStaff(
+  data: Partial<Record<(typeof PONTO_CLOUD_USER_FIELDS)[number], unknown>>
+): boolean {
+  return PONTO_CLOUD_USER_FIELDS.some((field) => data[field] !== undefined);
+}
+
 // biome-ignore lint/suspicious/useAwait: FastifyPluginAsync requires async
 export const usersRoutes: FastifyPluginAsync = async (app) => {
+  async function canViewLaborCost(request: FastifyRequest): Promise<boolean> {
+    const result = await app.auth.api.userHasPermission({
+      body: {
+        role: getRole(request),
+        permissions: { parts: ["viewCost"] },
+      },
+    });
+    return result.success;
+  }
+
+  function stripLaborCost<T extends Record<string, unknown>>(
+    user: T,
+    allowed: boolean
+  ) {
+    if (allowed) {
+      return user;
+    }
+    const { laborCostPerHour: _laborCostPerHour, ...rest } = user;
+    return rest;
+  }
+
+  async function assertCanWriteLaborCost(
+    request: FastifyRequest,
+    data: { laborCostPerHour?: unknown }
+  ): Promise<void> {
+    if (data.laborCostPerHour === undefined) {
+      return;
+    }
+    const [manage, viewCost] = await Promise.all([
+      app.auth.api.userHasPermission({
+        body: { role: getRole(request), permissions: { user: ["update"] } },
+      }),
+      canViewLaborCost(request),
+    ]);
+    if (!(manage.success && viewCost)) {
+      throw new AppError("FORBIDDEN");
+    }
+  }
+
+  function syncPontoCloudStaff(request: FastifyRequest): void {
+    // Best-effort e fora da resposta — a conta local é a autoridade e uma
+    // Cloud em baixo nunca pode impedir criar/editar/desativar utilizadores.
+    pushPontoCloudConfig(app.prisma, request.log).catch(() => null);
+  }
+
   async function canAccessUser(
     requestingUser: { id: string; role: string } | null,
     targetId: string,
@@ -80,7 +143,11 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
         parsed.data,
         getRole(request) !== Role.OWNER
       );
-      return reply.send(result);
+      const allowed = await canViewLaborCost(request);
+      return reply.send({
+        ...result,
+        users: result.users.map((user) => stripLaborCost(user, allowed)),
+      });
     }
   );
 
@@ -100,8 +167,19 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
     },
     async (request, reply) => {
       const { id } = request.params as { id: string };
-      const user = await getById(app.prisma, id);
-      return reply.send(user);
+      // Tal como na listagem: não-OWNER recebe a projeção sem campos do
+      // livro de ponto (telefone, horário, flags são dados do OWNER).
+      const user = await getById(
+        app.prisma,
+        id,
+        getRole(request) !== Role.OWNER // nonOwner → sem campos de ponto
+      );
+      return reply.send(
+        stripLaborCost(
+          user as Record<string, unknown>,
+          await canViewLaborCost(request)
+        )
+      );
     }
   );
 
@@ -133,21 +211,25 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
+      await assertCanWriteLaborCost(request, parsed.data);
       const user = await createUserSvc(
         app.prisma,
-        {
-          createUser: (args: unknown) =>
-            app.auth.api.createUser(
-              args as Parameters<typeof app.auth.api.createUser>[0]
-            ),
-        },
-        request.headers as unknown as Headers,
         parsed.data,
         getUserId(request),
         getRole(request)
       );
+      if (touchesPontoCloudStaff(parsed.data)) {
+        syncPontoCloudStaff(request);
+      }
 
-      return reply.status(201).send(user);
+      return reply
+        .status(201)
+        .send(
+          stripLaborCost(
+            user as Record<string, unknown>,
+            await canViewLaborCost(request)
+          )
+        );
     }
   );
 
@@ -190,7 +272,15 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
         isActive,
         getRole(request)
       );
-      return reply.send(user);
+      // Ativar/desativar entra diretamente no filtro da escala (isActive)
+      // mesmo quando mais nenhum campo do utilizador mudou.
+      syncPontoCloudStaff(request);
+      return reply.send(
+        stripLaborCost(
+          user as Record<string, unknown>,
+          await canViewLaborCost(request)
+        )
+      );
     }
   );
 
@@ -265,12 +355,46 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
         });
       }
 
+      // Campos do livro de ponto são configuração de staff (gestão), não
+      // self-service: um técnico a editar o próprio perfil não pode ligar
+      // pontoEnabled/externalWork/pontoSmsAllowed a si mesmo — externalWork
+      // auto-aprova registos e smsAllowed abre o canal SMS.
+      await assertCanWriteLaborCost(request, parsed.data);
+      let profileData = parsed.data;
+      if (getUserId(request) === id) {
+        const canManage = await app.auth.api.userHasPermission({
+          body: {
+            role: getRole(request),
+            permissions: { user: ["update"] },
+          },
+        });
+        if (!canManage?.success) {
+          const {
+            phoneE164: _p1,
+            pontoEnabled: _p2,
+            externalWork: _p3,
+            pontoSmsAllowed: _p4,
+            pontoScheduleStart: _p5,
+            pontoScheduleEnd: _p6,
+            pontoScheduleExempt: _p7,
+            pontoTeleworkDays: _p8,
+            ...rest
+          } = parsed.data;
+          profileData = rest;
+        }
+      }
+
       const updated = await updateUserProfileService(
         app.prisma,
         id,
-        parsed.data
+        profileData
       );
-      return reply.send(updated);
+      if (touchesPontoCloudStaff(profileData)) {
+        syncPontoCloudStaff(request);
+      }
+      return reply.send(
+        stripLaborCost(updated, await canViewLaborCost(request))
+      );
     }
   );
 
@@ -315,7 +439,17 @@ export const usersRoutes: FastifyPluginAsync = async (app) => {
       }
 
       const result = await getActivity(app.prisma, id, queryParsed.data);
-      return reply.send(result);
+      if (await canViewLaborCost(request)) {
+        return reply.send(result);
+      }
+      return reply.send({
+        ...result,
+        items: result.items.map((item) =>
+          item.action === "COST_UPDATED"
+            ? { ...item, fromValue: null, toValue: null }
+            : item
+        ),
+      });
     }
   );
 

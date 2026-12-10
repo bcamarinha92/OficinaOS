@@ -1,4 +1,5 @@
 import type { Prisma, PrismaClient } from "@generated/client";
+import { effectiveDialCode } from "@shared/constants/countries.js";
 import { AppError } from "@shared/errors/app-error.js";
 import type {
   CreateCustomerInput,
@@ -8,7 +9,7 @@ import type {
 } from "@shared/schemas/customer.schema";
 import {
   MIN_PHONE_SEARCH_DIGITS,
-  normalizePhone,
+  normalizePhoneE164,
   phoneSearchDigits,
 } from "@shared/utils/phone";
 import {
@@ -24,8 +25,22 @@ import {
   findUniqueWithJobs,
 } from "../repositories/customer.repository.js";
 
+function omitCustomerFileFields<T extends Record<string, unknown>>(row: T) {
+  const { address: _address, notes: _notes, ...rest } = row;
+  return rest;
+}
+
 /** Upper bound on phone matches folded into a search; plenty for a shop. */
 const PHONE_MATCH_LIMIT = 200;
+
+/** Indicativo da loja para normalização E.164 e pesquisa (fallback +351). */
+async function shopDialCode(prisma: PrismaClient): Promise<string> {
+  const settings = await prisma.shopSettings.findUnique({
+    select: { countryCode: true },
+    where: { id: "default" },
+  });
+  return effectiveDialCode(settings?.countryCode);
+}
 
 /**
  * Customers whose phone matches `term` ignoring spaces and a +351/00351
@@ -35,7 +50,8 @@ async function phoneMatchClause(
   prisma: PrismaClient,
   term: string
 ): Promise<Prisma.CustomerWhereInput | null> {
-  const digits = phoneSearchDigits(term);
+  const dial = await shopDialCode(prisma);
+  const digits = phoneSearchDigits(term, dial);
   if (digits.length < MIN_PHONE_SEARCH_DIGITS) {
     return null;
   }
@@ -44,30 +60,40 @@ async function phoneMatchClause(
   if (letters > 0) {
     return null;
   }
-  const ids = await findIdsByPhoneDigits(prisma, digits, PHONE_MATCH_LIMIT);
+  const ids = await findIdsByPhoneDigits(
+    prisma,
+    digits,
+    PHONE_MATCH_LIMIT,
+    dial
+  );
   return ids.length > 0 ? { id: { in: ids } } : null;
 }
 
-export async function create(prisma: PrismaClient, input: CreateCustomerInput) {
-  const email = input.email?.trim() || null;
+const PERSONAL_FIELDS = ["address", "city", "notes"] as const;
+type PersonalField = (typeof PERSONAL_FIELDS)[number];
+type PersonalValues = Record<PersonalField, string | null>;
 
-  // Same phone in another format ("912 345 678" vs "912345678") would slip
-  // past the unique index and create a duplicate customer. Surface the
-  // existing one instead; the caller can explicitly opt to reuse it.
-  const existing = await findByNormalizedPhone(
-    prisma,
-    normalizePhone(input.phone)
-  );
-  if (existing && !input.useExisting) {
-    throw new AppError("DUPLICATE_CUSTOMER_PHONE", {
-      existingCustomerId: existing.id,
-      existingCustomerName: existing.name,
-    });
-  }
+/** Trimmed address/city/notes; blank values become null. */
+function personalFields(input: CreateCustomerInput): PersonalValues {
+  return {
+    address: input.address?.trim() || null,
+    city: input.city?.trim() || null,
+    notes: input.notes?.trim() || null,
+  };
+}
 
-  // Only reached for an existing customer the caller chose to reuse — keep
-  // their name, fill in what the form added.
+function buildReuseUpdateData(
+  input: CreateCustomerInput,
+  canEditExisting: boolean,
+  canWritePersonalData: boolean,
+  personal: PersonalValues,
+  current: Partial<PersonalValues> | null
+): Record<string, unknown> {
   const updateData: Record<string, unknown> = {};
+  if (!canEditExisting) {
+    return updateData;
+  }
+  const email = input.email?.trim() || null;
   if (email) {
     updateData.email = email;
   }
@@ -82,13 +108,82 @@ export async function create(prisma: PrismaClient, input: CreateCustomerInput) {
   if (taxId) {
     updateData.taxId = taxId;
   }
+  // Fork hdt: a reused customer only receives the personal fields it does
+  // not have yet. A quick-add form must never silently replace staff notes
+  // such as "não dar crédito" — changing them goes through update().
+  if (canWritePersonalData) {
+    for (const field of PERSONAL_FIELDS) {
+      if (personal[field] && !current?.[field]) {
+        updateData[field] = personal[field];
+      }
+    }
+  }
+  return updateData;
+}
 
-  const phone = existing?.phone ?? input.phone.trim();
+export async function create(
+  prisma: PrismaClient,
+  input: CreateCustomerInput,
+  options: { canEditExisting?: boolean; canWritePersonalData?: boolean } = {}
+) {
+  const email = input.email?.trim() || null;
+
+  // Same phone in another format ("912 345 678" vs "912345678") would slip
+  // past the unique index and create a duplicate customer. Surface the
+  // existing one instead; the caller can explicitly opt to reuse it. Numbers
+  // are stored in E.164 (issue #77): national input gets the shop's dial
+  // code, and the dedupe lookup matches legacy rows written without it.
+  const dial = await shopDialCode(prisma);
+  const e164 = normalizePhoneE164(input.phone, dial);
+  const existing = await findByNormalizedPhone(
+    prisma,
+    e164,
+    dial,
+    input.phone.replace(/\D/g, "")
+  );
+  if (existing && !input.useExisting) {
+    throw new AppError("DUPLICATE_CUSTOMER_PHONE", {
+      existingCustomerId: existing.id,
+      existingCustomerName: existing.name,
+    });
+  }
+
+  // Only reached for an existing customer the caller chose to reuse — keep
+  // their name, fill in what the form added. Reusing a match is part of
+  // create, but changing it is an edit; create-only roles must not overwrite
+  // customer-file data through quick-add.
+  const canEditExisting = existing && options.canEditExisting === true;
+  const canWritePersonalData = options.canWritePersonalData === true;
+  const personal = personalFields(input);
+  const { address, city, notes } = personal;
+  if (!(existing || canWritePersonalData) && (address || city || notes)) {
+    throw new AppError("CUSTOMER_PERSONAL_FIELDS_FORBIDDEN");
+  }
+  const taxId = input.taxId?.trim() || null;
+  const current =
+    existing &&
+    canEditExisting &&
+    canWritePersonalData &&
+    (address || city || notes)
+      ? await customerFindUnique(prisma, existing.id)
+      : null;
+  const updateData = buildReuseUpdateData(
+    input,
+    canEditExisting === true,
+    canWritePersonalData,
+    personal,
+    current
+  );
+
+  const phone = existing?.phone ?? e164;
   return await customerUpsert(prisma, { phone }, updateData, {
     email,
     name: input.name,
     phone,
     taxId,
+    address: canWritePersonalData ? address : null,
+    city: canWritePersonalData ? city : null,
+    notes: canWritePersonalData ? notes : null,
     whatsappConsent: input.whatsappConsent ?? false,
     whatsappConsentAt: input.whatsappConsent ? new Date() : null,
   });
@@ -109,13 +204,25 @@ export async function update(
     updateData.name = data.name;
   }
   if (data.phone !== undefined) {
-    updateData.phone = data.phone;
+    updateData.phone = normalizePhoneE164(
+      data.phone,
+      await shopDialCode(prisma)
+    );
   }
   if (data.email !== undefined) {
     updateData.email = data.email?.trim() || null;
   }
   if (data.taxId !== undefined) {
     updateData.taxId = data.taxId?.trim() || null;
+  }
+  if (data.address !== undefined) {
+    updateData.address = data.address?.trim() || null;
+  }
+  if (data.city !== undefined) {
+    updateData.city = data.city?.trim() || null;
+  }
+  if (data.notes !== undefined) {
+    updateData.notes = data.notes?.trim() || null;
   }
   if (data.whatsappConsent !== undefined) {
     updateData.whatsappConsent = data.whatsappConsent;
@@ -171,10 +278,10 @@ export async function list(
 
   let nextCursor: string | null = null;
   if (customers.length > limit) {
-    const last = customers.pop();
-    if (last) {
-      nextCursor = last.id;
-    }
+    customers.pop(); // probe record — detecta a página seguinte, não entra na resposta
+    // Cursor = último registo INCLUÍDO — `id < cursor` é exclusivo, usar o
+    // probe saltava um cliente por página.
+    nextCursor = customers.at(-1)?.id ?? null;
   }
 
   // Global opt-in overview (unfiltered): powers the consent-rate card.
@@ -187,7 +294,14 @@ export async function list(
     }
   }
 
-  return { consentSummary, customers, nextCursor, totalCount };
+  return {
+    consentSummary,
+    customers: customers.map((row) =>
+      omitCustomerFileFields(row as unknown as Record<string, unknown>)
+    ),
+    nextCursor,
+    totalCount,
+  };
 }
 
 export async function search(

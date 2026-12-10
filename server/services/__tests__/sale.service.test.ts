@@ -26,8 +26,15 @@ function makePrisma(
     partsCatalog: {
       findMany: vi.fn().mockResolvedValue(catalogParts),
     },
+    shopSettings: {
+      findUnique: vi.fn().mockResolvedValue({ fiscalRegion: "ACORES" }),
+    },
     stockMovement: {
       create: vi.fn().mockResolvedValue({}),
+    },
+    tradeIn: {
+      findMany: vi.fn().mockResolvedValue([]),
+      updateMany: vi.fn().mockResolvedValue({ count: 1 }),
     },
     sale: {
       create: vi
@@ -129,6 +136,218 @@ describe("create sale", () => {
     expect(prisma.sale.create).not.toHaveBeenCalled();
   });
 
+  it("allows a trade-in resale without a reference price when override is allowed", async () => {
+    const prisma = makePrisma([]);
+    prisma.tradeIn.findMany.mockResolvedValue([
+      {
+        code: "RET-2026-000001",
+        id: "ti-1",
+        purchasePrice: 10_000,
+        status: "PURCHASED",
+      },
+    ]);
+    const input = {
+      items: [
+        {
+          category: "OTHER" as const,
+          name: "iPhone 12 usado",
+          quantity: 1,
+          tradeInId: "ti-1",
+          unitPrice: 22_300,
+        },
+      ],
+      payments: [{ amount: 22_300, method: "CASH" as const }],
+    };
+
+    await create(prisma, makeApp(), input, "user-1", {
+      canOverridePrice: true,
+    });
+
+    expect(prisma.tradeIn.updateMany).toHaveBeenCalledWith({
+      data: { status: "SOLD" },
+      where: { id: "ti-1", status: "PURCHASED" },
+    });
+    expect(prisma.sale.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          items: expect.objectContaining({
+            create: [
+              expect.objectContaining({
+                itemCode: "RET-2026-000001",
+                taxExemptionReason: "M13",
+                marginVatRatePercent: 16,
+              }),
+            ],
+          }),
+        }),
+      })
+    );
+  });
+
+  it("sells a trade-in at its resale price without override permission", async () => {
+    const prisma = makePrisma([]);
+    prisma.tradeIn.findMany.mockResolvedValue([
+      {
+        code: "RET-2026-000001",
+        id: "ti-1",
+        purchasePrice: 10_000,
+        resalePrice: 22_300,
+        status: "PURCHASED",
+      },
+    ]);
+    const input = {
+      items: [
+        {
+          category: "OTHER" as const,
+          name: "iPhone 12 usado",
+          quantity: 1,
+          seenResalePrice: 22_300,
+          tradeInId: "ti-1",
+          unitPrice: 22_300,
+        },
+      ],
+      payments: [{ amount: 22_300, method: "CASH" as const }],
+    };
+
+    const result = await create(prisma, makeApp(), input, "user-1");
+
+    expect(result.saleCode).toBe("SALE-2026-000001");
+    expect(prisma.sale.create).toHaveBeenCalled();
+  });
+
+  it("rejects with 409 when the resale price changes before sale commit", async () => {
+    const prisma = makePrisma([]);
+    const before = {
+      code: "RET-2026-000001",
+      id: "ti-1",
+      purchasePrice: 10_000,
+      resalePrice: 22_300,
+      status: "PURCHASED",
+    };
+    const after = { ...before, resalePrice: 24_900 };
+    prisma.tradeIn.findMany
+      .mockResolvedValueOnce([before])
+      .mockResolvedValueOnce([after]);
+    const input = {
+      items: [
+        {
+          category: "OTHER" as const,
+          name: "iPhone 12 usado",
+          quantity: 1,
+          seenResalePrice: 22_300,
+          tradeInId: "ti-1",
+          unitPrice: 22_300,
+        },
+      ],
+      payments: [{ amount: 22_300, method: "CASH" as const }],
+    };
+
+    await expect(
+      create(prisma, makeApp(), input, "user-1")
+    ).rejects.toMatchObject({
+      code: "TRADE_IN_RESALE_PRICE_CHANGED",
+      message: "errors.trade_in_resale_price_changed",
+    });
+    expect(prisma.tradeIn.findMany).toHaveBeenCalledTimes(2);
+    expect(prisma.sale.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects changing a trade-in resale price without parts:overridePrice", async () => {
+    const prisma = makePrisma([]);
+    prisma.tradeIn.findMany.mockResolvedValue([
+      {
+        code: "RET-2026-000001",
+        id: "ti-1",
+        purchasePrice: 10_000,
+        resalePrice: 22_300,
+        status: "PURCHASED",
+      },
+    ]);
+    const input = {
+      items: [
+        {
+          category: "OTHER" as const,
+          name: "iPhone 12 usado",
+          quantity: 1,
+          tradeInId: "ti-1",
+          unitPrice: 24_900,
+        },
+      ],
+      payments: [{ amount: 24_900, method: "CASH" as const }],
+    };
+
+    await expect(
+      create(prisma, makeApp(), input, "user-1")
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    expect(prisma.sale.create).not.toHaveBeenCalled();
+  });
+
+  it("treats a zero resale price as missing when override is missing", async () => {
+    const prisma = makePrisma([]);
+    prisma.tradeIn.findMany.mockResolvedValue([
+      {
+        code: "RET-2026-000001",
+        id: "ti-1",
+        purchasePrice: 10_000,
+        resalePrice: 0,
+        status: "PURCHASED",
+      },
+    ]);
+    const input = {
+      items: [
+        {
+          category: "OTHER" as const,
+          name: "iPhone 12 usado",
+          quantity: 1,
+          tradeInId: "ti-1",
+          unitPrice: 22_300,
+        },
+      ],
+      payments: [{ amount: 22_300, method: "CASH" as const }],
+    };
+
+    await expect(
+      create(prisma, makeApp(), input, "user-1")
+    ).rejects.toMatchObject({
+      code: "TRADE_IN_RESALE_PRICE_REQUIRED",
+    });
+    expect(prisma.sale.create).not.toHaveBeenCalled();
+  });
+
+  it("rejects a trade-in without resale price when override is missing", async () => {
+    const prisma = makePrisma([]);
+    prisma.tradeIn.findMany.mockResolvedValue([
+      {
+        code: "RET-2026-000001",
+        id: "ti-1",
+        purchasePrice: 10_000,
+        status: "PURCHASED",
+      },
+    ]);
+    const input = {
+      items: [
+        {
+          category: "OTHER" as const,
+          name: "iPhone 12 usado",
+          quantity: 1,
+          tradeInId: "ti-1",
+          unitPrice: 22_300,
+        },
+      ],
+      payments: [{ amount: 22_300, method: "CASH" as const }],
+    };
+
+    await expect(
+      create(prisma, makeApp(), input, "user-1")
+    ).rejects.toMatchObject({
+      code: "TRADE_IN_RESALE_PRICE_REQUIRED",
+      message: "errors.trade_in_resale_price_required",
+    });
+    expect(prisma.sale.create).not.toHaveBeenCalled();
+  });
+
   it("fires the low-stock hook inside the transaction", async () => {
     const prisma = makePrisma([
       { id: "part-1", stockQuantity: 10, defaultPrice: 3500 },
@@ -155,6 +374,7 @@ describe("create sale", () => {
         balanceAfter: 8,
         createdById: "user-1",
         partId: "part-1",
+        partLifetimeId: "part-1",
         quantity: -2,
         type: "CONSUMPTION",
       },

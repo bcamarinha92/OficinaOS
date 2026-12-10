@@ -5,6 +5,7 @@ import { useParams } from "react-router";
 import SignaturePad from "@/components/reports/signature-pad";
 import { Icon } from "@/components/ui/icon";
 import api, { type ApiError } from "@/lib/api";
+import { formatCurrency } from "@/lib/format";
 
 function LanguageSwitcher() {
   const { i18n, t } = useTranslation();
@@ -32,21 +33,56 @@ function LanguageSwitcher() {
 }
 
 interface PublicShop {
+  currency: string | null;
   logoUrl: string | null;
   name: string | null;
+}
+
+/** Data do documento no fuso em que foi escrita — o cliente assina
+ * exatamente o que fica gravado, mesmo noutro fuso. */
+function formatSignDate(
+  iso: string,
+  locale: string,
+  timeZone?: string | null
+): string {
+  return new Date(iso).toLocaleString(
+    locale,
+    timeZone ? { timeZone } : undefined
+  );
 }
 
 /** Redacted view of the frozen document — what the customer is signing. */
 interface PublicDocument {
   accessories: string[];
+  currency: string | null;
   customerName: string;
   deposit: number | null;
   device: string;
   estimatedCost: number | null;
   estimatedDelivery: string | null;
+  // "loaner-agreement" marks the loaner term (a document separate from the
+  // intake ficha) — it carries the same mapped fields plus structured ones.
+  kind?: "loaner-agreement";
+  // Loaner agreement only: staff note that is part of the signed document
+  // — shown separately when a fleet unit already identifies the device.
+  note?: string | null;
   problem: string;
   termsText: string;
+  /** Fuso em que as datas do documento foram escritas — a assinatura
+   *  mostra exatamente o que fica gravado, não o fuso do navegador. */
+  timeZone?: string | null;
   urgent: boolean;
+}
+
+/** Moeda a apresentar: a congelada no documento vence (é a que o cliente
+ *  viu ao assinar); a da loja ao vivo é só fallback para sessões antigas. */
+function signMoney(
+  value: number,
+  documentCurrency: string | null,
+  shopCurrency: string,
+  locale: string
+): string {
+  return formatCurrency(value, documentCurrency ?? shopCurrency, locale);
 }
 
 type PageState = "loading" | "ready" | "signed" | "done" | "expired";
@@ -55,6 +91,7 @@ export default function SignPage() {
   const { t, i18n } = useTranslation();
   const { token } = useParams<{ token: string }>();
   const [state, setState] = useState<PageState>("loading");
+  const [shopCurrency, setShopCurrency] = useState<string>("EUR");
   const [shopName, setShopName] = useState<string | null>(null);
   const [shopLogoUrl, setShopLogoUrl] = useState<string | null>(null);
   const [logoFailed, setLogoFailed] = useState(false);
@@ -74,6 +111,7 @@ export default function SignPage() {
       }
       if (shopRes.status === "fulfilled") {
         const shop = shopRes.value.data as PublicShop;
+        setShopCurrency(shop.currency ?? "EUR");
         setShopName(shop.name ?? null);
         setShopLogoUrl(shop.logoUrl ?? null);
       }
@@ -217,7 +255,11 @@ export default function SignPage() {
                     </div>
                     <div className="flex justify-between gap-4">
                       <dt className="text-on-surface-variant">
-                        {t("sign_doc_device")}
+                        {t(
+                          document.kind === "loaner-agreement"
+                            ? "sign_doc_loaner_unit"
+                            : "sign_doc_device"
+                        )}
                       </dt>
                       <dd className="font-medium text-on-surface">
                         {document.device}
@@ -225,7 +267,11 @@ export default function SignPage() {
                     </div>
                     <div className="flex justify-between gap-4">
                       <dt className="shrink-0 text-on-surface-variant">
-                        {t("sign_doc_problem")}
+                        {t(
+                          document.kind === "loaner-agreement"
+                            ? "sign_doc_repair_device"
+                            : "sign_doc_problem"
+                        )}
                       </dt>
                       <dd className="text-right font-medium text-on-surface">
                         {document.problem}
@@ -237,7 +283,22 @@ export default function SignPage() {
                           {t("sign_doc_estimate")}
                         </dt>
                         <dd className="font-medium text-on-surface">
-                          {document.estimatedCost.toFixed(2)} €
+                          {signMoney(
+                            document.estimatedCost,
+                            document.currency,
+                            shopCurrency,
+                            i18n.language
+                          )}
+                        </dd>
+                      </div>
+                    )}
+                    {document.note && (
+                      <div className="flex justify-between gap-4">
+                        <dt className="shrink-0 text-on-surface-variant">
+                          {t("sign_doc_note")}
+                        </dt>
+                        <dd className="text-right font-medium text-on-surface">
+                          {document.note}
                         </dd>
                       </div>
                     )}
@@ -247,8 +308,10 @@ export default function SignPage() {
                           {t("sign_doc_delivery")}
                         </dt>
                         <dd className="font-medium text-on-surface">
-                          {new Date(document.estimatedDelivery).toLocaleString(
-                            i18n.language
+                          {formatSignDate(
+                            document.estimatedDelivery,
+                            i18n.language,
+                            document.timeZone
                           )}
                         </dd>
                       </div>

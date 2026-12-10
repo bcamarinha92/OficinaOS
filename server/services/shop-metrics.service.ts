@@ -1,5 +1,8 @@
 import type { PrismaClient } from "@generated/client";
 import type { FastifyBaseLogger } from "fastify";
+import { resolveShopTimezone } from "../../shared/timezones";
+import { getOrCreateShopSettings } from "../repositories/settings.repository.js";
+import { dayRange, zonedDateTimeToUtc } from "../utils/time-range.js";
 import { cloudFetch } from "./cloud.service.js";
 
 /**
@@ -21,20 +24,6 @@ interface DayMetrics {
   salesCount: number;
 }
 
-/** Local calendar bounds [start, end) of the given day. */
-function dayBounds(day: Date): { start: Date; end: Date } {
-  const start = new Date(day.getFullYear(), day.getMonth(), day.getDate());
-  const end = new Date(start);
-  end.setDate(end.getDate() + 1);
-  return { start, end };
-}
-
-function localDateString(day: Date): string {
-  const m = String(day.getMonth() + 1).padStart(2, "0");
-  const d = String(day.getDate()).padStart(2, "0");
-  return `${day.getFullYear()}-${m}-${d}`;
-}
-
 function toCents(amount: unknown): number {
   return Math.round(Number(amount ?? 0) * 100);
 }
@@ -42,9 +31,10 @@ function toCents(amount: unknown): number {
 /** Aggregate one shop-local calendar day into a metrics row. */
 export async function computeDailyMetrics(
   prisma: PrismaClient,
-  day: Date
+  tz: string,
+  at: Date
 ): Promise<DayMetrics> {
-  const { start, end } = dayBounds(day);
+  const { start, end, date } = dayRange(tz, at);
   const inDay = { gte: start, lt: end };
 
   const [
@@ -81,7 +71,7 @@ export async function computeDailyMetrics(
   ]);
 
   return {
-    date: localDateString(day),
+    date,
     revenueCents:
       toCents(salePayments._sum.amount) + toCents(jobPayments._sum.amount),
     jobsOpened,
@@ -103,13 +93,26 @@ export async function syncShopMetrics(
   token: string,
   log: FastifyBaseLogger
 ): Promise<void> {
+  // Same resolution as the dashboard scope: settings.timezone, env TZ, UTC.
+  // Without it the "day" would be the server's, not the shop's.
+  const settings = await getOrCreateShopSettings(prisma);
+  const tz = resolveShopTimezone(settings);
+
+  // "Yesterday" in the shop's calendar: derive it from today's zoned date
+  // instead of subtracting a server-local day, so a server in another
+  // timezone never skips or doubles a day around DST transitions.
   const today = new Date();
-  const yesterday = new Date(today);
-  yesterday.setDate(yesterday.getDate() - 1);
+  const { date: todayDate } = dayRange(tz, today);
+  const [y, m, d] = todayDate.split("-").map(Number);
+  // Meio-dia no fuso da loja, não em UTC — em fusos a leste de UTC+12 o
+  // meio-dia UTC já cai no dia civil seguinte e «ontem» duplicava hoje.
+  const yc = new Date(Date.UTC(y ?? 0, (m ?? 1) - 1, (d ?? 1) - 1));
+  const ymd = `${yc.getUTCFullYear()}-${String(yc.getUTCMonth() + 1).padStart(2, "0")}-${String(yc.getUTCDate()).padStart(2, "0")}`;
+  const yesterday = zonedDateTimeToUtc(tz, ymd, "12:00") ?? new Date();
 
   const days = await Promise.all([
-    computeDailyMetrics(prisma, yesterday),
-    computeDailyMetrics(prisma, today),
+    computeDailyMetrics(prisma, tz, yesterday),
+    computeDailyMetrics(prisma, tz, today),
   ]);
 
   const res = await cloudFetch(apiUrl, "/shops/metrics", {
