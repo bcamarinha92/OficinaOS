@@ -69,10 +69,25 @@ async function phoneMatchClause(
   return ids.length > 0 ? { id: { in: ids } } : null;
 }
 
+const PERSONAL_FIELDS = ["address", "city", "notes"] as const;
+type PersonalField = (typeof PERSONAL_FIELDS)[number];
+type PersonalValues = Record<PersonalField, string | null>;
+
+/** Trimmed address/city/notes; blank values become null. */
+function personalFields(input: CreateCustomerInput): PersonalValues {
+  return {
+    address: input.address?.trim() || null,
+    city: input.city?.trim() || null,
+    notes: input.notes?.trim() || null,
+  };
+}
+
 function buildReuseUpdateData(
   input: CreateCustomerInput,
   canEditExisting: boolean,
-  canWritePersonalData: boolean
+  canWritePersonalData: boolean,
+  personal: PersonalValues,
+  current: Partial<PersonalValues> | null
 ): Record<string, unknown> {
   const updateData: Record<string, unknown> = {};
   if (!canEditExisting) {
@@ -93,13 +108,15 @@ function buildReuseUpdateData(
   if (taxId) {
     updateData.taxId = taxId;
   }
-  const address = input.address?.trim() || null;
-  const notes = input.notes?.trim() || null;
-  if (canWritePersonalData && address) {
-    updateData.address = address;
-  }
-  if (canWritePersonalData && notes) {
-    updateData.notes = notes;
+  // Fork hdt: a reused customer only receives the personal fields it does
+  // not have yet. A quick-add form must never silently replace staff notes
+  // such as "não dar crédito" — changing them goes through update().
+  if (canWritePersonalData) {
+    for (const field of PERSONAL_FIELDS) {
+      if (personal[field] && !current?.[field]) {
+        updateData[field] = personal[field];
+      }
+    }
   }
   return updateData;
 }
@@ -137,16 +154,25 @@ export async function create(
   // customer-file data through quick-add.
   const canEditExisting = existing && options.canEditExisting === true;
   const canWritePersonalData = options.canWritePersonalData === true;
-  const address = input.address?.trim() || null;
-  const notes = input.notes?.trim() || null;
-  if (!(existing || canWritePersonalData) && (address || notes)) {
+  const personal = personalFields(input);
+  const { address, city, notes } = personal;
+  if (!(existing || canWritePersonalData) && (address || city || notes)) {
     throw new AppError("CUSTOMER_PERSONAL_FIELDS_FORBIDDEN");
   }
   const taxId = input.taxId?.trim() || null;
+  const current =
+    existing &&
+    canEditExisting &&
+    canWritePersonalData &&
+    (address || city || notes)
+      ? await customerFindUnique(prisma, existing.id)
+      : null;
   const updateData = buildReuseUpdateData(
     input,
     canEditExisting === true,
-    canWritePersonalData
+    canWritePersonalData,
+    personal,
+    current
   );
 
   const phone = existing?.phone ?? e164;
@@ -156,6 +182,7 @@ export async function create(
     phone,
     taxId,
     address: canWritePersonalData ? address : null,
+    city: canWritePersonalData ? city : null,
     notes: canWritePersonalData ? notes : null,
     whatsappConsent: input.whatsappConsent ?? false,
     whatsappConsentAt: input.whatsappConsent ? new Date() : null,
@@ -190,6 +217,9 @@ export async function update(
   }
   if (data.address !== undefined) {
     updateData.address = data.address?.trim() || null;
+  }
+  if (data.city !== undefined) {
+    updateData.city = data.city?.trim() || null;
   }
   if (data.notes !== undefined) {
     updateData.notes = data.notes?.trim() || null;

@@ -24,5 +24,6 @@ export const customerOperationalSelect = {
 export const customerJobSelect = {
   ...customerOperationalSelect,
   address: true,
+  city: true,
   notes: true,
 } satisfies Prisma.CustomerSelect;

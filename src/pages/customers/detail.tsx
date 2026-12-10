@@ -1,4 +1,9 @@
 import type { JobStatusType } from "@shared/constants";
+import {
+  CUSTOMER_ADDRESS_MAX,
+  CUSTOMER_CITY_MAX,
+  CUSTOMER_NOTES_MAX,
+} from "@shared/schemas/customer.schema";
 import { isValidPhone } from "@shared/utils/phone";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -6,6 +11,7 @@ import { Link, useParams } from "react-router";
 import { toast } from "sonner";
 import { RecordWorkflow } from "@/components/modules/tasks/record-workflow";
 import { Field } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { StatusBadge } from "@/components/ui/status-badge";
 import { Textarea } from "@/components/ui/textarea";
 import { BusinessHistory } from "@/pages/business/history";
@@ -27,6 +33,7 @@ export default function CustomerDetailPage() {
   const [editPhone, setEditPhone] = useState("");
   const [editEmail, setEditEmail] = useState("");
   const [editAddress, setEditAddress] = useState("");
+  const [editCity, setEditCity] = useState("");
   const [editNotes, setEditNotes] = useState("");
 
   useEffect(() => {
@@ -41,6 +48,7 @@ export default function CustomerDetailPage() {
       setEditPhone(currentCustomer.phone);
       setEditEmail(currentCustomer.email ?? "");
       setEditAddress(currentCustomer.address ?? "");
+      setEditCity(currentCustomer.city ?? "");
       setEditNotes(currentCustomer.notes ?? "");
     }
   }, [currentCustomer]);
@@ -100,6 +108,7 @@ export default function CustomerDetailPage() {
         // "" → null); undefined would leave the old email untouched.
         email,
         address: editAddress.trim(),
+        city: editCity.trim(),
         notes: editNotes.trim(),
       });
       await fetchCustomer(currentCustomer.id);
@@ -188,16 +197,25 @@ export default function CustomerDetailPage() {
             <Field label={t("customer_edit_address")}>
               <Textarea
                 id="edit-address"
-                maxLength={300}
+                maxLength={CUSTOMER_ADDRESS_MAX}
                 onChange={(e) => setEditAddress(e.target.value)}
                 rows={2}
                 value={editAddress}
               />
             </Field>
+            <Field label={t("customer_edit_city")}>
+              <Input
+                autoComplete="address-level2"
+                id="edit-city"
+                maxLength={CUSTOMER_CITY_MAX}
+                onChange={(e) => setEditCity(e.target.value)}
+                value={editCity}
+              />
+            </Field>
             <Field label={t("customer_edit_notes")}>
               <Textarea
                 id="edit-notes"
-                maxLength={2000}
+                maxLength={CUSTOMER_NOTES_MAX}
                 onChange={(e) => setEditNotes(e.target.value)}
                 rows={3}
                 value={editNotes}
@@ -239,6 +257,14 @@ export default function CustomerDetailPage() {
                   location_on
                 </span>
                 {currentCustomer.address}
+              </p>
+            )}
+            {currentCustomer.city && (
+              <p className="text-on-surface-variant">
+                <span className="material-symbols-outlined me-2 align-middle text-sm">
+                  location_city
+                </span>
+                {currentCustomer.city}
               </p>
             )}
             {currentCustomer.notes && (

@@ -11,6 +11,7 @@ interface CreatedCustomer {
 
 interface CreateCustomerInput {
   address?: string;
+  city?: string;
   email?: string;
   name: string;
   notes?: string;

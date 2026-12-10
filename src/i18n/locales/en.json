@@ -22,6 +22,7 @@
     "duplicate_phone": "A customer with this phone already exists: {{name}}",
     "use_existing": "Use existing customer",
     "address": "Address",
+    "city": "Town / city",
     "notes": "Notes"
   },
   "add_new_part": "Add New Part",
@@ -3831,6 +3832,7 @@
   "lan_https_manual_removed": "Certificate removed.",
   "lan_https_manual_remove_failed": "Could not remove the certificate.",
   "customer_edit_address": "Address",
+  "customer_edit_city": "Town / city",
   "customer_edit_notes": "Notes",
   "bot_reply_debounce_label": "Wait for the customer to finish writing (seconds)",
   "bot_reply_debounce_help": "The AI waits this many seconds without new messages and then sends one reply for the whole sequence (0–30; with 0, it replies immediately, as before).",

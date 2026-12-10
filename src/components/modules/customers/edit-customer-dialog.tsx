@@ -1,3 +1,8 @@
+import {
+  CUSTOMER_ADDRESS_MAX,
+  CUSTOMER_CITY_MAX,
+  CUSTOMER_NOTES_MAX,
+} from "@shared/schemas/customer.schema";
 import type { Customer } from "@shared/types";
 import { isValidPhone } from "@shared/utils/phone";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -18,6 +23,7 @@ interface EditCustomerDialogProps {
 
 interface FormData {
   address: string;
+  city: string;
   email: string;
   name: string;
   notes: string;
@@ -28,6 +34,7 @@ interface FormData {
 
 interface UpdatePayload {
   address?: string;
+  city?: string;
   email?: string;
   name?: string;
   notes?: string;
@@ -53,6 +60,9 @@ function buildUpdatePayload(form: FormData, customer: Customer): UpdatePayload {
   if ((form.address.trim() || null) !== (customer.address ?? null)) {
     data.address = form.address.trim();
   }
+  if ((form.city.trim() || null) !== (customer.city ?? null)) {
+    data.city = form.city.trim();
+  }
   if ((form.notes.trim() || null) !== (customer.notes ?? null)) {
     data.notes = form.notes.trim();
   }
@@ -69,6 +79,7 @@ function isDirty(form: FormData, customer: Customer): boolean {
     form.email !== (customer.email ?? "") ||
     form.taxId !== (customer.taxId ?? "") ||
     form.address !== (customer.address ?? "") ||
+    form.city !== (customer.city ?? "") ||
     form.notes !== (customer.notes ?? "") ||
     form.whatsappConsent !== (customer.whatsappConsent ?? false)
   );
@@ -87,6 +98,7 @@ export default function EditCustomerDialog({
     phone: customer.phone,
     taxId: customer.taxId ?? "",
     address: customer.address ?? "",
+    city: customer.city ?? "",
     notes: customer.notes ?? "",
     whatsappConsent: customer.whatsappConsent ?? false,
   });
@@ -124,6 +136,7 @@ export default function EditCustomerDialog({
       phone: customer.phone,
       taxId: customer.taxId ?? "",
       address: customer.address ?? "",
+      city: customer.city ?? "",
       notes: customer.notes ?? "",
       whatsappConsent: customer.whatsappConsent ?? false,
     });
@@ -269,7 +282,7 @@ export default function EditCustomerDialog({
               <>
                 <Field label={t("customer_edit_address")}>
                   <Textarea
-                    maxLength={300}
+                    maxLength={CUSTOMER_ADDRESS_MAX}
                     onChange={(e) =>
                       setForm((p) => ({ ...p, address: e.target.value }))
                     }
@@ -278,9 +291,20 @@ export default function EditCustomerDialog({
                   />
                 </Field>
 
+                <Field label={t("customer_edit_city")}>
+                  <Input
+                    autoComplete="address-level2"
+                    maxLength={CUSTOMER_CITY_MAX}
+                    onChange={(e) =>
+                      setForm((p) => ({ ...p, city: e.target.value }))
+                    }
+                    value={form.city}
+                  />
+                </Field>
+
                 <Field label={t("customer_edit_notes")}>
                   <Textarea
-                    maxLength={2000}
+                    maxLength={CUSTOMER_NOTES_MAX}
                     onChange={(e) =>
                       setForm((p) => ({ ...p, notes: e.target.value }))
                     }

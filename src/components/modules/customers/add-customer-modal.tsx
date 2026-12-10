@@ -1,3 +1,8 @@
+import {
+  CUSTOMER_ADDRESS_MAX,
+  CUSTOMER_CITY_MAX,
+  CUSTOMER_NOTES_MAX,
+} from "@shared/schemas/customer.schema";
 import { isValidPhone } from "@shared/utils/phone";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -22,6 +27,7 @@ const INITIAL_FORM = {
   phone: "",
   taxId: "",
   address: "",
+  city: "",
   notes: "",
   whatsappConsent: false,
 };
@@ -35,6 +41,7 @@ function isDirty(form: typeof INITIAL_FORM): boolean {
     form.email !== INITIAL_FORM.email ||
     form.taxId !== INITIAL_FORM.taxId ||
     form.address !== INITIAL_FORM.address ||
+    form.city !== INITIAL_FORM.city ||
     form.notes !== INITIAL_FORM.notes ||
     form.whatsappConsent !== INITIAL_FORM.whatsappConsent
   );
@@ -121,6 +128,7 @@ export default function AddCustomerModal({
         email: form.email.trim() || undefined,
         taxId: form.taxId.trim() || undefined,
         address: form.address.trim() || undefined,
+        city: form.city.trim() || undefined,
         notes: form.notes.trim() || undefined,
         whatsappConsent: form.whatsappConsent || undefined,
       });
@@ -257,10 +265,23 @@ export default function AddCustomerModal({
                   </Label>
                   <Textarea
                     id="add-customer-address"
-                    maxLength={300}
+                    maxLength={CUSTOMER_ADDRESS_MAX}
                     onChange={(e) => updateForm("address", e.target.value)}
                     rows={2}
                     value={form.address}
+                  />
+                </div>
+
+                <div>
+                  <Label htmlFor="add-customer-city">
+                    {t("add_customer_modal.city")}
+                  </Label>
+                  <Input
+                    autoComplete="address-level2"
+                    id="add-customer-city"
+                    maxLength={CUSTOMER_CITY_MAX}
+                    onChange={(e) => updateForm("city", e.target.value)}
+                    value={form.city}
                   />
                 </div>
 
@@ -270,7 +291,7 @@ export default function AddCustomerModal({
                   </Label>
                   <Textarea
                     id="add-customer-notes"
-                    maxLength={2000}
+                    maxLength={CUSTOMER_NOTES_MAX}
                     onChange={(e) => updateForm("notes", e.target.value)}
                     rows={3}
                     value={form.notes}

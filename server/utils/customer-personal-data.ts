@@ -1,7 +1,7 @@
 import type { FastifyRequest } from "fastify";
 import { getRole } from "./request.js";
 
-/** Morada e notas livres do cliente seguem a mesma regra dos dados pessoais
+/** Morada (e localidade, fork hdt) e notas livres do cliente seguem a mesma regra dos dados pessoais
  * das retomas: OWNER e FRONT_DESK veem; perfis operacionais sem essa
  * permissão recebem o cliente sem os dois campos. */
 export async function canViewCustomerPersonalData(
@@ -25,6 +25,7 @@ export function omitCustomerPersonalData<T>(customer: T): T {
   }
   const {
     address: _address,
+    city: _city,
     notes: _notes,
     ...rest
   } = customer as Record<string, unknown>;

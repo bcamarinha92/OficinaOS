@@ -78,6 +78,7 @@ export async function findUniqueWithJobs(prisma: DbClient, id: string) {
     select: {
       ...customerOperationalSelect,
       address: true,
+      city: true,
       jobs: {
         orderBy: { createdAt: "desc" },
         select: {

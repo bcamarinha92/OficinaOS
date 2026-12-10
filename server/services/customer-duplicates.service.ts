@@ -418,6 +418,7 @@ async function readFreshCustomerPair(
   const freshRows = await tx.customer.findMany({
     select: {
       address: true,
+      city: true,
       email: true,
       id: true,
       lastRemarketingAt: true,
@@ -439,6 +440,7 @@ async function readFreshCustomerPair(
 
 interface MergeFieldRow {
   address: string | null;
+  city: string | null;
   email: string | null;
   lastRemarketingAt: Date | null;
   notes: string | null;
@@ -460,6 +462,7 @@ function resolveMergedFields(
     !freshKeep.email && freshMerged.email ? "email" : null,
     !freshKeep.taxId && freshMerged.taxId ? "taxId" : null,
     !freshKeep.address && freshMerged.address ? "address" : null,
+    !freshKeep.city && freshMerged.city ? "city" : null,
     (!freshKeep.notes && freshMerged.notes) ||
     notesResolution.source === "combined"
       ? "notes"
@@ -467,6 +470,8 @@ function resolveMergedFields(
   ].filter((field): field is string => Boolean(field));
   return {
     address: freshKeep.address ?? freshMerged.address,
+    // Fork hdt: a localidade segue a mesma regra da morada.
+    city: freshKeep.city ?? freshMerged.city,
     email: freshKeep.email ?? freshMerged.email,
     fieldsFromMerged,
     lastRemarketing,
@@ -481,6 +486,7 @@ function buildCustomerMergeUpdate(
 ) {
   return {
     address: fields.address,
+    city: fields.city,
     email: fields.email,
     ...(fields.lastRemarketing
       ? { lastRemarketingAt: fields.lastRemarketing }

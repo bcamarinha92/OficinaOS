@@ -16,6 +16,7 @@ interface CustomerJob {
 
 interface CustomerDetail {
   address: string | null;
+  city: string | null;
   createdAt: string;
   email: string | null;
   id: string;
@@ -66,6 +67,7 @@ interface CustomersState {
     id: string,
     data: {
       address?: string;
+      city?: string;
       email?: string;
       name?: string;
       notes?: string;
@@ -245,6 +247,7 @@ export const useCustomersStore = create<CustomersState>((set) => ({
             ? {
                 ...state.currentCustomer,
                 address: updated.address,
+                city: updated.city,
                 email: updated.email,
                 name: updated.name,
                 notes: updated.notes,

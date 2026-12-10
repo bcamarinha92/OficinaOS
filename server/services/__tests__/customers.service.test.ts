@@ -188,6 +188,109 @@ describe("create", () => {
   });
 });
 
+// Fork hdt: localidade e preenchimento só de campos vazios ao reutilizar.
+describe("create — city and fill-only reuse (fork hdt)", () => {
+  let prisma: ReturnType<typeof mockPrisma>;
+
+  beforeEach(() => {
+    prisma = mockPrisma();
+  });
+
+  function mockExisting(current: Record<string, unknown>) {
+    (prisma.$queryRaw as ReturnType<typeof vi.fn>).mockResolvedValue([
+      { id: "cust-9", name: "Maria Silva", phone: "912345678" },
+    ]);
+    (prisma.customer.findUnique as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "cust-9",
+      ...current,
+    });
+    (prisma.customer.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "cust-9",
+    });
+  }
+
+  function upsertCall() {
+    return (prisma.customer.upsert as ReturnType<typeof vi.fn>).mock
+      .calls[0][0];
+  }
+
+  it("stores trimmed address, city and notes, blank ones as null", async () => {
+    (prisma.customer.upsert as ReturnType<typeof vi.fn>).mockResolvedValue({
+      id: "cust-1",
+    });
+
+    await create(
+      prisma,
+      {
+        address: "  Rua das Flores 12  ",
+        city: "   ",
+        name: "Rui",
+        notes: " Cliente antigo ",
+        phone: "912345678",
+      },
+      { canWritePersonalData: true }
+    );
+
+    expect(upsertCall().create).toMatchObject({
+      address: "Rua das Flores 12",
+      city: null,
+      notes: "Cliente antigo",
+    });
+  });
+
+  it("refuses a city without personal-data permission", async () => {
+    await expect(
+      create(prisma, { city: "Faro", name: "Rui", phone: "912345678" })
+    ).rejects.toMatchObject({ code: "CUSTOMER_PERSONAL_FIELDS_FORBIDDEN" });
+    expect(prisma.customer.upsert).not.toHaveBeenCalled();
+  });
+
+  it("fills empty address, city and notes on a reused customer", async () => {
+    mockExisting({ address: null, city: null, notes: null });
+
+    await create(
+      prisma,
+      {
+        address: "Rua Nova 3",
+        city: "Loulé",
+        name: "Maria S.",
+        notes: "VIP",
+        phone: "912 345 678",
+        useExisting: true,
+      },
+      { canEditExisting: true, canWritePersonalData: true }
+    );
+
+    expect(upsertCall().update).toMatchObject({
+      address: "Rua Nova 3",
+      city: "Loulé",
+      notes: "VIP",
+    });
+  });
+
+  it("never overwrites address, city or notes a reused customer already has", async () => {
+    mockExisting({ address: null, city: "Faro", notes: "Não dar crédito" });
+
+    await create(
+      prisma,
+      {
+        address: "Rua Nova 3",
+        city: "Loulé",
+        name: "Maria S.",
+        notes: "VIP",
+        phone: "912 345 678",
+        useExisting: true,
+      },
+      { canEditExisting: true, canWritePersonalData: true }
+    );
+
+    const { update: data } = upsertCall();
+    expect(data).toHaveProperty("address", "Rua Nova 3");
+    expect(data).not.toHaveProperty("city");
+    expect(data).not.toHaveProperty("notes");
+  });
+});
+
 describe("update", () => {
   let prisma: ReturnType<typeof mockPrisma>;
 

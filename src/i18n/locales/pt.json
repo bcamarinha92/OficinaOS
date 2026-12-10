@@ -22,6 +22,7 @@
     "duplicate_phone": "Já existe um cliente com este telefone: {{name}}",
     "use_existing": "Usar cliente existente",
     "address": "Morada",
+    "city": "Localidade",
     "notes": "Notas"
   },
   "add_new_part": "Adicionar nova peça",
@@ -3831,6 +3832,7 @@
   "lan_https_manual_removed": "Certificado removido.",
   "lan_https_manual_remove_failed": "Não foi possível remover o certificado.",
   "customer_edit_address": "Morada",
+  "customer_edit_city": "Localidade",
   "customer_edit_notes": "Notas",
   "bot_reply_debounce_label": "Aguarde que o cliente termine de escrever (segundos)",
   "bot_reply_debounce_help": "A IA espera este número de segundos sem mensagens novas e depois envia uma única resposta para toda a sequência (0–30; 0 responde de imediato, como antes).",
